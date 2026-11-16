@@ -1,21 +1,15 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#18c964" />
-    <title>WeQuota · 聊天额度大屏</title>
-    <script>
-      try {
-        var savedTheme = localStorage.getItem('wequota_theme')
-        document.documentElement.dataset.theme =
-          savedTheme === 'dark' ? 'dark' : 'light'
-      } catch (e) {
-        document.documentElement.dataset.theme = 'light'
-      }
-    </script>
+    <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="WeQuota · 本地优先的微信聊天 Token 用量大屏" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>WeQuota · 本地微信额度大屏</title>
   </head>
-  <body>
+  <body data-weui-theme="dark">
     <div id="app"></div>
     <script type="module" src="/src/main.js"></script>
   </body>

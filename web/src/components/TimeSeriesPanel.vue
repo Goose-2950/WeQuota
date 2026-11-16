@@ -19,7 +19,7 @@ const ranges = [
   { key: 'day', label: '按天', days: 7 },
   { key: 'day30', label: '近 30 天', days: 30 }
 ]
-const range = ref('hour')
+const range = ref('day')
 
 async function load() {
   loading.value = true

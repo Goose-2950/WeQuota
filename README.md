@@ -16,12 +16,14 @@
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 <p align="center">
-  <img src="docs/screenshots/dashboard-light.png" alt="WeQuota 数据大屏 · 浅色模式" width="920">
+  <img src="docs/screenshots/dashboard-hero.png" alt="WeQuota 深空数据大屏 · 首屏" width="920">
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard-dark.png" alt="WeQuota 数据大屏 · 深色模式" width="920">
+  <img src="docs/screenshots/dashboard-console.png" alt="WeQuota 深空控制台 · 数据面板" width="920">
 </p>
+
+<p align="center"><sub>界面截图使用本地拦截的合成演示数据，不包含真实联系人信息。</sub></p>
 
 ## 为什么需要 WeQuota？
 
@@ -45,7 +47,7 @@ WeQuota 把“聊了多少、花了多少、该不该停”变成看得见的数
 - **联系人消耗 TOP 10**：快速定位高消耗对话
 - **额度卡片**：已用 / 剩余 / 百分比，点击弹出 WeUI 额度对话框
 - **全部联系人筛选**：虚拟滚动列表，支持数万联系人
-- **浅色 / 深色主题**：基于 WeUI 原生变量，跟随本地切换
+- **深空主题**：黑色星场、绿色行星光弧、深色玻璃控制台；桌面端由本地视频驱动光弧，手机和减少动态模式使用 canvas 兜底
 
 ### 🎯 额度与提醒
 

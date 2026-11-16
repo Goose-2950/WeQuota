@@ -268,19 +268,27 @@ class Database:
             conn.close()
 
     def list_peer_summaries(self, account_id: str | None = None) -> list[dict[str, Any]]:
-        """列出全部联系人与消息数（联系人表 + 消息表合并，不截断 TOP N）。"""
+        """列出全部联系人与消息数（联系人表 + 消息表合并，不截断 TOP N）。
+
+        先按 peer_id 聚合联系人/消息里的名字，再单独统计消息数，避免
+        contacts × messages 的笛卡尔式临时表把 SQLite 磁盘打满。
+        """
         account = account_id or ""
         sql = (
-            "SELECT p.peer_id, "
-            "COALESCE(NULLIF(MAX(p.peer_name), ''), p.peer_id) AS peer_name, "
-            "COUNT(m.id) AS messages "
-            "FROM ("
-            "  SELECT peer_id, peer_name FROM contacts WHERE account_id = ? "
-            "  UNION ALL "
-            "  SELECT peer_id, peer_name FROM messages WHERE account_id = ?"
-            ") p "
-            "LEFT JOIN messages m ON m.account_id = ? AND m.peer_id = p.peer_id "
-            "GROUP BY p.peer_id "
+            "WITH peers AS ("
+            "  SELECT peer_id, MAX(NULLIF(peer_name, '')) AS peer_name FROM ("
+            "    SELECT peer_id, peer_name FROM contacts WHERE account_id = ? "
+            "    UNION ALL "
+            "    SELECT peer_id, peer_name FROM messages WHERE account_id = ?"
+            "  ) GROUP BY peer_id"
+            "), counts AS ("
+            "  SELECT peer_id, COUNT(*) AS messages FROM messages "
+            "  WHERE account_id = ? GROUP BY peer_id"
+            ") "
+            "SELECT peers.peer_id, "
+            "COALESCE(peers.peer_name, peers.peer_id) AS peer_name, "
+            "COALESCE(counts.messages, 0) AS messages "
+            "FROM peers LEFT JOIN counts ON counts.peer_id = peers.peer_id "
             "ORDER BY messages DESC, peer_name ASC"
         )
         conn = self._connect()

@@ -91,6 +91,22 @@ defineProps({
       <path d="M12 3 20 6v5.5c0 4.8-3.2 7.8-8 9.5-4.8-1.7-8-4.7-8-9.5V6z" />
       <path d="m8.5 12 2.2 2.2 4.8-4.8" />
     </g>
+    <g v-else-if="name === 'bolt'">
+      <path d="M13.2 2.5 4.5 13.4h6.1L9.9 21.5 19.5 10h-6.2z" />
+    </g>
+    <g v-else-if="name === 'arrow-down'">
+      <path d="M12 4.5v14.5M6.5 13.5 12 19l5.5-5.5" />
+    </g>
+    <g v-else-if="name === 'arrow-up-right'">
+      <path d="M7 17 17 7M8 7h9v9" />
+    </g>
+    <g v-else-if="name === 'lock'">
+      <rect x="5" y="10" width="14" height="10" rx="2.2" />
+      <path d="M8.5 10V7.4a3.5 3.5 0 0 1 7 0V10M12 14v2.5" />
+    </g>
+    <g v-else-if="name === 'sparkle'">
+      <path d="M12 3.5c.7 4.6 2.4 6.3 7 7-4.6.7-6.3 2.4-7 7-.7-4.6-2.4-6.3-7-7 4.6-.7 6.3-2.4 7-7z" />
+    </g>
     <g v-else>
       <circle cx="12" cy="12" r="8" />
     </g>

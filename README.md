@@ -238,7 +238,7 @@ wequota/             后端：FastAPI、采集、计量、额度、提醒、SQLi
 web/                 前端：Vue 3 + WeUI + GSAP + ECharts
 installer/           安装、自检、打包
 tests/               后端测试
-docs/                架构与使用文档
+docs/                架构与使用文档（改进方向见 docs/IMPROVEMENTS.md）
 assets/              tiktoken 缓存；语音模型运行时放入 assets/models
 data/                本地运行数据（gitignore）
 ```

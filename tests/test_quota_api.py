@@ -81,3 +81,38 @@ def test_delete_rule_is_account_scoped(client):
     b = client.get("/api/quota/rules", params={"account_id": "accB"}).json()["items"]
     assert [r["peer_id"] for r in a] == ["p1"]
     assert b == []
+
+
+def test_mock_ingest_uses_default_account(db):
+    """P1-15：默认账号不是 wxid_demo 时，演示数据应写入默认账号。"""
+    client = TestClient(create_app(db=db, account_id="accA"))
+    client.post("/api/ingest/mock")
+    accounts = {i["account_id"] for i in client.get("/api/accounts").json()["items"]}
+    assert accounts == {"accA"}
+
+
+def test_meter_run_scopes_quota_to_requested_account(db):
+    """P1-15：手动计量只评估请求账号的额度。"""
+    from datetime import datetime
+
+    from wequota.config import QuotaConfig
+    from wequota.contracts import MessageEnvelope
+
+    now = datetime.now().astimezone()
+    for account in ("accA", "accB"):
+        msg = MessageEnvelope(account_id=account, msg_id=f"{account}-1", peer_id="p1",
+                              direction="recv", msg_type="text", timestamp=now, text="x")
+        msg.token_count = 100
+        db.upsert_messages([msg])
+
+    client = TestClient(create_app(
+        db=db, account_id="accA",
+        quota_config=QuotaConfig(default_limit_tokens=10_000)))
+    client.post("/api/meter/run", params={"account_id": "accB"})
+
+    a = client.get("/api/quota/usage", params={"account_id": "accA",
+                                               "peer_id": "p1"}).json()["items"][0]
+    b = client.get("/api/quota/usage", params={"account_id": "accB",
+                                               "peer_id": "p1"}).json()["items"][0]
+    assert a["used"] == 0
+    assert b["used"] == 100

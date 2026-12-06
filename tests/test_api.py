@@ -78,6 +78,24 @@ def test_token_total_is_reported(client):
     assert total > 0
 
 
+def test_total_uses_default_account_not_hardcoded(db):
+    """P1-8：/api/stats/total 不传账号时应使用默认账号。"""
+    from wequota.contracts import MessageEnvelope
+
+    msg = MessageEnvelope(account_id="accA", msg_id="a1", peer_id="p1",
+                          direction="recv", msg_type="text", timestamp=NOW, text="x")
+    msg.token_count = 42
+    db.upsert_messages([msg])
+    db.upsert_messages([MessageEnvelope(
+        account_id="wxid_demo", msg_id="d1", peer_id="p1",
+        direction="recv", msg_type="text", timestamp=NOW, text="x")])
+
+    client = TestClient(create_app(db=db, account_id="accA"))
+    assert client.get("/api/stats/total").json()["tokens"] == 42
+    assert client.get("/api/stats/total",
+                      params={"account_id": "wxid_demo"}).json()["tokens"] == 0
+
+
 def test_peers_endpoint(client):
     client.post("/api/ingest/mock")
     peers = client.get("/api/peers").json()["items"]

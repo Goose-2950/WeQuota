@@ -97,3 +97,27 @@ def test_websocket_replays_recent_history(env):
     with env["client"].websocket_connect("/ws/alerts") as ws:
         payload = ws.receive_json()
         assert payload["peer_id"] == "old"
+
+
+def test_alerts_default_to_default_account(env):
+    """P1-10：不传账号时只返回默认账号的告警。"""
+    for account, peer in (("wxid_demo", "mine"), ("wxid_other", "theirs")):
+        env["db"].log_alert(account, peer, "exceeded", 200, 100, NOW)
+    items = env["client"].get("/api/alerts").json()["items"]
+    assert [i["peer_id"] for i in items] == ["mine"]
+
+    other = env["client"].get("/api/alerts", params={"account_id": "wxid_other"}).json()["items"]
+    assert [i["peer_id"] for i in other] == ["theirs"]
+
+
+def test_websocket_does_not_push_other_account(env):
+    """P1-10：WS 只推当前账号（默认账号）的告警。"""
+    with env["client"].websocket_connect("/ws/alerts") as ws:
+        env["dispatcher"].dispatch([AlertEvent(
+            account_id="wxid_other", peer_id="other_peer", level=AlertLevel.WARN,
+            used=900, limit=1000, ratio=0.9)])
+        env["dispatcher"].dispatch([AlertEvent(
+            account_id="wxid_demo", peer_id="mine_peer", level=AlertLevel.WARN,
+            used=900, limit=1000, ratio=0.9)])
+        payload = ws.receive_json()
+        assert payload["peer_id"] == "mine_peer"

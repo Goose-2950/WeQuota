@@ -877,7 +877,7 @@ onBeforeUnmount(() => {
                   <QuotaCards :items="filteredUsage" @edit="openEdit" @add="openAdd" />
                 </div>
                 <div id="alerts" class="span-5">
-                  <AlertPanel />
+                  <AlertPanel :account-id="accountId" />
                 </div>
 
                 <div id="ranking" class="span-7">

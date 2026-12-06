@@ -370,3 +370,86 @@ def test_default_limit_scans_unruled_messages(db):
     engine.run_pending(now=NOW)
     assert engine.usage("noise", now=NOW).used == 400
     assert _unapplied(db) == []
+
+
+# ---------- 保存规则只补计当前 peer（P1-6） ----------
+
+def test_set_rule_only_backfills_its_own_peer(db):
+    """改 A 的额度不应顺带把 B 积压的消息计入（P1-6）。"""
+    db.upsert_messages([
+        _metered_msg("a1", 500, peer_id="a"),
+        _metered_msg("b1", 900, peer_id="b"),
+    ])
+    engine = QuotaEngine(db)
+    engine.set_rule(rule(peer_id="a", limit_tokens=10_000), now=NOW)
+
+    assert engine.usage("a", now=NOW).used == 500
+    assert engine.usage("b", now=NOW).used == 0
+    # B 的消息仍留在待处理队列
+    assert _unapplied(db) == ["b1"]
+
+
+# ---------- 切换窗口类型重算用量（P1-9） ----------
+
+def test_switching_window_type_rebuilds_usage(db):
+    db.upsert_messages([_metered_msg("m1", 100, peer_id="p")])
+    engine = QuotaEngine(db)
+    engine.set_rule(rule(peer_id="p", window_type="daily", limit_tokens=10_000), now=NOW)
+    assert engine.usage("p", now=NOW).used == 100
+
+    engine.set_rule(rule(peer_id="p", window_type="monthly", limit_tokens=10_000), now=NOW)
+    u = engine.usage("p", now=NOW)
+    assert u.used == 100
+    assert (u.window_start.day, u.window_start.month) == (1, 10)
+
+    engine.set_rule(rule(peer_id="p", window_type="weekly", limit_tokens=10_000), now=NOW)
+    assert engine.usage("p", now=NOW).used == 100
+
+
+def test_switching_custom_range_rebuilds_usage(db):
+    db.upsert_messages([_metered_msg("m1", 100, peer_id="p")])
+    engine = QuotaEngine(db)
+    engine.set_rule(rule(peer_id="p", window_type="custom", limit_tokens=10_000,
+                         custom_start=NOW - timedelta(days=1),
+                         custom_end=NOW + timedelta(days=1)), now=NOW)
+    assert engine.usage("p", now=NOW).used == 100
+
+    engine.set_rule(rule(peer_id="p", window_type="custom", limit_tokens=10_000,
+                         custom_start=NOW - timedelta(days=3),
+                         custom_end=NOW + timedelta(days=1)), now=NOW)
+    assert engine.usage("p", now=NOW).used == 100
+
+
+def test_changing_only_limit_does_not_reset_usage(db):
+    """只改额度数值不应清空用量，只重置提醒标记。"""
+    db.upsert_messages([_metered_msg("m1", 900, peer_id="p")])
+    engine = QuotaEngine(db)
+    engine.set_rule(rule(peer_id="p", limit_tokens=10_000), now=NOW)
+    assert engine.usage("p", now=NOW).used == 900
+    engine.set_rule(rule(peer_id="p", limit_tokens=1000), now=NOW)
+    assert engine.usage("p", now=NOW).used == 900
+
+
+# ---------- 重新计量不翻倍（P1-14） ----------
+
+def test_reset_metering_also_clears_usage(db):
+    from wequota.metering import Meter
+    from wequota.metering_pipeline import MeteringPipeline
+
+    msg = env("m1", NOW, 0)
+    msg.token_count = None
+    db.upsert_messages([msg])
+    pipeline = MeteringPipeline(db, Meter())
+    pipeline.run_until_drained()
+
+    engine = QuotaEngine(db)
+    engine.set_rule(rule(peer_id="peer_a", limit_tokens=10_000), now=NOW)
+    before = engine.usage("peer_a", now=NOW).used
+    assert before > 0
+
+    db.reset_metering()
+    assert engine.usage("peer_a", now=NOW).used == 0
+
+    pipeline.run_until_drained()
+    engine.run_pending(now=NOW)
+    assert engine.usage("peer_a", now=NOW).used == before

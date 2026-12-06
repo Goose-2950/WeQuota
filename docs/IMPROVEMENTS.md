@@ -40,18 +40,18 @@
 | P0 | `/api/messages` 不传 `account_id` 时返回所有账号（已修复） | 多账号数据隔离失效，存在串号展示风险 |
 | P0 | 前端删除额度规则不带 `account_id`（已修复） | 多账号时会误删默认账号的规则 |
 | P0 | 规则停用期间的消息被永久标记为已应用（已修复） | 重新启用后用量仍为 0，token 丢失 |
-| P1 | 设置接口把字符串 `"false"` 解析成 `True` | 非浏览器客户端或脚本可能改错开关 |
-| P1 | 访问令牌支持 `?token=`，且默认为空 | 令牌可能进入访问日志；默认无鉴权 |
-| P1 | `GET /api/accounts` 内探测资料并写库 | GET 有副作用，且可能阻塞请求 |
-| P1 | `save_values()` 非原子写配置，秘密明文落盘 | 断电可能写坏配置；秘密缺少额外保护 |
-| P1 | 合并账号时直接改运行中的同步线程字段 | 合并与采集并发时存在竞态 |
-| P1 | 切换日/周/月额度窗口后用量从 0 开始 | 已计入旧窗口的 token 不会重算 |
-| P1 | 告警列表/WebSocket 回放不按账号过滤 | 多账号时看到并弹出别人的告警 |
-| P1 | 提醒冷却键不含 `account_id` | 其它账号同 peer 的告警被误抑制 |
-| P1 | 免打扰时段直接丢弃已标记告警 | 告警永久丢失，早上不会补发 |
-| P1 | 发送失败仍写入冷却，额度告警不重试 | 邮件临时故障即丢提醒，与资金告警语义不一致 |
-| P1 | `reset_metering()` 不清理 `quota_usage` | 重新计量后额度用量翻倍 |
-| P1 | `/api/ingest/mock`、`/api/meter/run` 写死默认账号 | 多账号下演示/手动计量写错账号 |
+| P1 | 设置接口把字符串 `"false"` 解析成 `True`（已修复） | 非浏览器客户端或脚本可能改错开关 |
+| P1 | 访问令牌支持 `?token=`，且默认为空（已修复） | 令牌可能进入访问日志；默认无鉴权 |
+| P1 | `GET /api/accounts` 内探测资料并写库（已修复） | GET 有副作用，且可能阻塞请求 |
+| P1 | `save_values()` 非原子写配置，秘密明文落盘（部分修复） | 断电可能写坏配置；秘密缺少额外保护 |
+| P1 | 合并账号时直接改运行中的同步线程字段（已修复） | 合并与采集并发时存在竞态 |
+| P1 | 切换日/周/月额度窗口后用量从 0 开始（已修复） | 已计入旧窗口的 token 不会重算 |
+| P1 | 告警列表/WebSocket 回放不按账号过滤（已修复） | 多账号时看到并弹出别人的告警 |
+| P1 | 提醒冷却键不含 `account_id`（已修复） | 其它账号同 peer 的告警被误抑制 |
+| P1 | 免打扰时段直接丢弃已标记告警（已修复） | 告警永久丢失，早上不会补发 |
+| P1 | 发送失败仍写入冷却，额度告警不重试（已修复） | 邮件临时故障即丢提醒，与资金告警语义不一致 |
+| P1 | `reset_metering()` 不清理 `quota_usage`（已修复） | 重新计量后额度用量翻倍 |
+| P1 | `/api/ingest/mock`、`/api/meter/run` 写死默认账号（已修复） | 多账号下演示/手动计量写错账号 |
 | P2 | 每次 SQLite 操作新建连接，无统一 PRAGMA | 连接开销大，锁等待行为不一致 |
 | P2 | `app.py`、`App.vue` 体量过大，缺少模块边界 | 维护和测试成本持续上升 |
 | P2 | `/api/peers` 一次返回约 2MB，无分页/ETag | 首屏慢、内存峰值高、弱网体验差 |
@@ -356,6 +356,8 @@ self.db.mark_quota_applied(row["id"])
 
 ### P1-1 访问令牌的传递与默认值
 
+> 状态：已修复（2026-12-06）。HTTP 只接受 `Authorization: Bearer`，`?token=` 直接 401 并记日志；WebSocket 改用 `POST /api/ws-ticket` 换取 60 秒一次性票据（用后即焚），前端 `connectAlerts()` 已切换；新增 `nosniff`/`Referrer-Policy`/CSP 响应头。回归测试见 `tests/test_auth.py`。
+
 **现状**
 
 - `wequota/app.py:123` 的鉴权中间件同时接受 `Authorization: Bearer` 和 `?token=`。
@@ -386,6 +388,8 @@ self.db.mark_quota_applied(row["id"])
 ---
 
 ### P1-2 设置开关的布尔解析
+
+> 状态：已修复（2026-12-06）。新增 `_coerce_bool()`，接受 true/false、1/0、on/off、yes/no，其它值报字段级错误。回归测试见 `tests/test_settings_api.py` 的布尔解析用例。
 
 **现状**
 
@@ -418,6 +422,8 @@ if spec.type == "toggle":
 
 ### P1-3 `GET /api/accounts` 的副作用与阻塞
 
+> 状态：已修复（2026-12-06）。`GET /api/accounts` 改为纯读；资料探测迁移到 `POST /api/accounts/refresh-profile`（可传 `account_id` 只刷一个）。回归测试见 `tests/test_collect_api.py`。
+
 **现状**
 
 `wequota/app.py:276` 的 `_accounts_payload()` 在每次 `GET /api/accounts` 时对缺少资料的账号调用 `detect_profile()`，并 `db.upsert_account()` 写库。
@@ -443,6 +449,8 @@ if spec.type == "toggle":
 ---
 
 ### P1-4 配置写入的原子性与秘密保护
+
+> 状态：已修复（2026-12-06，秘密保护除外）。`save_values()` 改为「临时文件 → flush+fsync → `os.replace`」，并在覆盖前备份 `config.json.bak`。密钥环/加密存储仍为后续项。回归测试见 `tests/test_settings_api.py` 的原子写用例。
 
 **现状**
 
@@ -472,6 +480,8 @@ if spec.type == "toggle":
 
 ### P1-5 合并账号与运行中同步线程的竞态
 
+> 状态：已修复（2026-12-06）。合并前 `sync_worker.stop()`，在 `finally` 中按原运行状态恢复，并把 `sync_paused` 返回给前端。回归测试见 `tests/test_collect_api.py::test_merge_accounts_pauses_and_resumes_sync_thread`。
+
 **现状**
 
 `wequota/app.py:338` 合并后直接修改运行中的 `sync_worker.account_id`、`sync_worker.quota`、`sync_worker.collector.account_id`，没有先停止线程或加锁。
@@ -500,6 +510,8 @@ if spec.type == "toggle":
 
 ### P1-6 修改单个额度规则会触发全局待计消息
 
+> 状态：已修复（2026-12-06）。`run_pending(peer_id=...)` 支持按联系人过滤，`set_rule()` 只补计当前 peer。回归测试见 `tests/test_quota.py::test_set_rule_only_backfills_its_own_peer`。
+
 **现状**
 
 `QuotaEngine.set_rule()`（`wequota/quota.py:157`）在保存规则后调用 `run_pending()`；`importer.import_rows()`（`wequota/importer.py:267`）导入后也调用 `quota.run_pending()`。而 `run_pending()` 扫描的是全库待计消息（叠加 P0-1/P0-2）。
@@ -523,6 +535,8 @@ if spec.type == "toggle":
 ---
 
 ### P1-7 总览 `alerts` 字段语义不准
+
+> 状态：已修复（2026-12-06）。新增 `db.count_alerts(account_id, start, end)`，总览改用真实 `COUNT(*)` 并按当前窗口过滤。回归测试见 `tests/test_stats_api.py`。
 
 **现状**
 
@@ -554,6 +568,8 @@ data["alerts"] = len(db.recent_alerts(account_id=account, limit=1000))
 
 ### P1-8 `/api/stats/total` 的默认账号错误
 
+> 状态：已修复（2026-12-06）。改用 `account_of(account_id)`。回归测试见 `tests/test_api.py::test_total_uses_default_account_not_hardcoded`。
+
 **现状**
 
 `wequota/app.py:613`：
@@ -582,6 +598,8 @@ return {"tokens": db.total_tokens(account_id or "wxid_demo", peer_id=peer_id)}
 ---
 
 ### P1-9 切换额度窗口类型会丢失当前窗口用量
+
+> 状态：已修复（2026-12-06）。`set_rule()` 检测 `window_type` / 自定义区间变化，调用 `db.reset_quota_state()` 清空该 peer 窗口用量并重置计量标记，再按消息重建；只改额度数值不清空用量。回归测试见 `tests/test_quota.py`。
 
 **现状**
 
@@ -619,6 +637,8 @@ if old and int(old["limit_tokens"]) != rule.limit_tokens:
 
 ### P1-10 告警面板与 WebSocket 回放不区分账号
 
+> 状态：已修复（2026-12-06）。`AlertHub` 历史与订阅按 `account_id` 分桶；`/api/alerts` 缺省只返回默认账号；WS 连接可用 `?account_id=` 绑定账号，无账号的广播事件仍会推送。回归测试见 `tests/test_alert_api.py`。
+
 **现状**
 
 - 后端 `/api/alerts`（`wequota/app.py:418`）支持 `account_id`，但不传时返回**所有账号**告警。
@@ -647,6 +667,8 @@ if old and int(old["limit_tokens"]) != rule.limit_tokens:
 ---
 
 ### P1-11 提醒冷却不区分账号
+
+> 状态：已修复（2026-12-06）。冷却键改为 `(account_id, peer_id, level, kind)`。回归测试见 `tests/test_alerting.py::test_cooldown_is_scoped_by_account`。
 
 **现状**
 
@@ -679,6 +701,8 @@ key = (event.peer_id, event.level.value, event.kind or "")
 
 ### P1-12 免打扰时段会永久丢弃已标记的告警
 
+> 状态：已修复（2026-12-06）。免打扰期间事件进入 `_deferred`，`flush_deferred()` 在窗口结束后补发；同步轮询每轮先 flush。回归测试见 `tests/test_alerting.py::test_quiet_hours_events_are_flushed_after_window`。
+
 **现状**
 
 - `QuotaEngine._emit()`（`wequota/quota.py:290`）在生成事件前就调用 `db.mark_alerted()` 和 `db.log_alert()`。
@@ -706,6 +730,8 @@ key = (event.peer_id, event.level.value, event.kind or "")
 ---
 
 ### P1-13 发送失败也写入冷却，额度告警没有重试
+
+> 状态：已修复（2026-12-06）。只有至少一个通道投递成功才写冷却；全失败则暂存并在下一轮重试（上限 `max_retries=3`），避免永久故障无限重试。回归测试见 `tests/test_alerting.py::test_failed_channel_is_retried_next_round`。
 
 **现状**
 
@@ -742,6 +768,8 @@ for e in pending:
 
 ### P1-14 `reset_metering()` 不清理用量，重算后额度翻倍
 
+> 状态：已修复（2026-12-06）。`reset_metering()` 在同一事务里清空 `token_count` 与 `quota_usage`，支持按 `account_id` 只重算一个账号。回归测试见 `tests/test_quota.py::test_reset_metering_also_clears_usage`。
+
 **现状**
 
 `Database.reset_metering()`（`wequota/storage.py:347`）只清空消息的计量结果：
@@ -775,6 +803,8 @@ UPDATE messages SET token_count=NULL, meter_detail=NULL, quota_applied=0
 ---
 
 ### P1-15 演示入口与手动计量写死默认账号
+
+> 状态：已修复（2026-12-06）。`/api/ingest/mock` 与 `/api/meter/run` 都接受可选 `account_id`，缺省走 `account_of()`。回归测试见 `tests/test_quota_api.py`。
 
 **现状**
 
@@ -1435,6 +1465,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### 里程碑 2：安全与可靠性（2–3 天）
 
+> 状态：P1-1 至 P1-15 已实现并通过全量测试（2026-12-06）；P1-4 的密钥环加密存储仍为后续项。
+
 1. P1-1 令牌传递与默认值。
 2. P1-2 布尔解析。
 3. P1-3 账号资料探测改为显式刷新。
@@ -1506,6 +1538,17 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 - [ ] 重新计量后额度用量不翻倍。
 - [ ] 默认账号不是 `wxid_demo` 时，演示数据写入默认账号。
 
+P1 安全与可靠性补充：
+
+- [ ] `?token=` 请求返回 401，Bearer 成功。
+- [ ] WebSocket 用一次性 ticket 连接，重复使用被拒。
+- [ ] 响应头包含 `nosniff`、`Referrer-Policy: no-referrer`、CSP。
+- [ ] 开关传 `"false"`/`"off"` 真正关闭，非法值返回字段错误。
+- [ ] `GET /api/accounts` 不写库；`POST /api/accounts/refresh-profile` 才刷新。
+- [ ] `config.json` 原子写，中断后旧文件仍可解析，存在 `.bak`。
+- [ ] `/api/stats/total` 缺省返回默认账号总量。
+- [ ] 总览 `alerts` 等于窗口内真实告警数（可 > 1000）。
+
 工程化：
 
 - [ ] `pytest -m "not slow"` < 60 秒。
@@ -1520,7 +1563,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 以下命令只用于说明问题，不代表已修复。所有数据均使用临时库或聚合数字，不包含真实联系人/聊天内容。
 
-> P0-1 至 P0-8 已修复；下方第 1–5、9–10、14 条现由回归测试覆盖，保留原始复现描述仅作历史参照。
+> P0-1 至 P0-8、P1-1 至 P1-15 已修复；下方条目现由回归测试覆盖，保留原始复现描述仅作历史参照。
 
 1. **待计消息跨账号**：两个账号各写 100 token 的消息，`QuotaEngine(db, "accA").run_pending()` 后 `usage("peerX") == 200`，`accB` 为 0。
 2. **待计消息饥饿**：写入 600 条无规则消息，连续 `run_pending()` 三轮，`pending` 始终为 600。

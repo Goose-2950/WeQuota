@@ -100,6 +100,33 @@ def test_unknown_key_is_ignored(env):
     assert body["changed"] == []
 
 
+# ---------------- 布尔解析（P1-2） ----------------
+
+@pytest.mark.parametrize("raw", ["false", "0", "off", "no", "n", " FALSE "])
+def test_toggle_accepts_false_spellings(env, raw):
+    body = env["client"].put("/api/settings", json={
+        "values": {"collector.enabled": raw}}).json()
+    assert body["errors"] == []
+    assert env["app"].state.collector_config.enabled is False
+    assert body["values"]["collector.enabled"] is False
+
+
+@pytest.mark.parametrize("raw", ["true", "1", "on", "yes", "y", "TRUE"])
+def test_toggle_accepts_true_spellings(env, raw):
+    env["client"].put("/api/settings", json={"values": {"collector.enabled": "false"}})
+    body = env["client"].put("/api/settings", json={
+        "values": {"collector.enabled": raw}}).json()
+    assert body["errors"] == []
+    assert env["app"].state.collector_config.enabled is True
+
+
+def test_toggle_rejects_garbage(env):
+    body = env["client"].put("/api/settings", json={
+        "values": {"collector.enabled": "maybe"}}).json()
+    assert body["errors"] and "true/false" in body["errors"][0]
+    assert env["app"].state.collector_config.enabled is True     # 未生效
+
+
 def test_quiet_hours_round_trip(env):
     env["client"].put("/api/settings", json={"values": {"alert.quiet_hours": "23-7"}})
     assert env["app"].state.alert_config.quiet_hours == [23, 7]
@@ -249,3 +276,46 @@ def test_without_config_path_settings_stay_in_memory_only(tmp_path):
     assert app.state.quota_config.default_limit_tokens == 777   # 内存里生效了
     assert not Path("config.json").exists() or \
         '"default_limit_tokens": 777' not in Path("config.json").read_text(encoding="utf-8")
+
+
+# ---------------- 原子写（P1-4） ----------------
+
+def test_save_values_keeps_old_config_on_interrupted_write(tmp_path, monkeypatch):
+    """写临时文件阶段失败时，旧 config.json 仍完整可解析。"""
+    import json as _json
+
+    from wequota.config import AppConfig
+    from wequota.settings import save_values
+
+    path = tmp_path / "config.json"
+    path.write_text(_json.dumps({"schema_version": 1, "app": {"auth_token": "old"}}),
+                    encoding="utf-8")
+
+    def boom(*args, **kwargs):
+        raise OSError("磁盘已满")
+
+    # os.replace 之前的任一步失败，都不能动旧文件
+    monkeypatch.setattr("os.fsync", boom)
+    with pytest.raises(OSError):
+        save_values(path, {"app": AppConfig(auth_token="new")}, 1)
+
+    data = _json.loads(path.read_text(encoding="utf-8"))
+    assert data["app"]["auth_token"] == "old"
+
+
+def test_save_values_writes_backup(tmp_path):
+    import json as _json
+
+    from wequota.config import AppConfig
+    from wequota.settings import save_values
+
+    path = tmp_path / "config.json"
+    path.write_text(_json.dumps({"schema_version": 1, "app": {"auth_token": "old"}}),
+                    encoding="utf-8")
+    save_values(path, {"app": AppConfig(auth_token="new")}, 1)
+
+    assert _json.loads(path.read_text(encoding="utf-8"))["app"]["auth_token"] == "new"
+    backup = path.with_name("config.json.bak")
+    assert backup.exists()
+    assert _json.loads(backup.read_text(encoding="utf-8"))["app"]["auth_token"] == "old"
+    assert not path.with_name("config.json.tmp").exists()

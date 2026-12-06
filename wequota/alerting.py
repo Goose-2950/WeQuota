@@ -278,15 +278,19 @@ class AlertHub:
     `asyncio.Queue` 不是线程安全的：在别的线程里 `put_nowait` 不会唤醒事件循环里
     等待的 `await queue.get()`，大屏会偶发收不到实时告警（Windows 真机实测可稳定复现）。
     因此订阅时记录所属事件循环，发布时统一走 `loop.call_soon_threadsafe`。
+
+    历史与订阅都按 `account_id` 分桶（P1-10）：多账号时不能把别人的告警推到
+    当前大屏，也不能在连接时回放别人的历史。
     """
 
     def __init__(self, history_size: int = 50) -> None:
-        self._history: deque[dict[str, Any]] = deque(maxlen=history_size)
-        self._subscribers: dict[asyncio.Queue, asyncio.AbstractEventLoop] = {}
+        self._history: dict[str, deque[dict[str, Any]]] = {}
+        self.history_size = history_size
+        self._subscribers: dict[asyncio.Queue, tuple[asyncio.AbstractEventLoop, str]] = {}
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, account_id: str = "*") -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
-        self._subscribers[q] = asyncio.get_running_loop()
+        self._subscribers[q] = (asyncio.get_running_loop(), account_id or "*")
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
@@ -295,14 +299,31 @@ class AlertHub:
     def subscriber_count(self) -> int:
         return len(self._subscribers)
 
-    def recent(self) -> list[dict[str, Any]]:
-        return list(self._history)
+    def recent(self, account_id: str | None = None) -> list[dict[str, Any]]:
+        """回放历史；传账号时只返回该账号 + 广播（无账号）事件。"""
+        if account_id:
+            out = list(self._history.get(account_id, ()))
+            out.extend(self._history.get("*", ()))
+            return out
+        out: list[dict[str, Any]] = []
+        for bucket in self._history.values():
+            out.extend(bucket)
+        return out
 
     def publish(self, payload: dict[str, Any]) -> None:
-        self._history.append(payload)
-        for q, loop in list(self._subscribers.items()):
+        # 没有 account_id 的告警（测试提醒/全局事件）进广播桶，所有订阅者都能收到
+        account = str(payload.get("account_id") or "*")
+        bucket = self._history.get(account)
+        if bucket is None:
+            bucket = deque(maxlen=self.history_size)
+            self._history[account] = bucket
+        bucket.append(payload)
+        for q, (loop, target) in list(self._subscribers.items()):
             if loop.is_closed():
                 self._subscribers.pop(q, None)
+                continue
+            # 广播事件发给所有人；普通事件只发给订阅该账号的人
+            if account != "*" and target not in ("*", account):
                 continue
             try:
                 loop.call_soon_threadsafe(q.put_nowait, payload)
@@ -352,7 +373,12 @@ class AlertDispatcher:
         self.config = config or AlertConfig()
         self.db = db
         self._now = now_fn or (lambda: datetime.now().astimezone())
-        self._last_sent: dict[tuple[str, str, str], datetime] = {}
+        self._last_sent: dict[tuple[str, str, str, str], datetime] = {}
+        # 免打扰期间暂存的事件；窗口结束后补发（P1-12）
+        self._deferred: list[AlertEvent] = []
+        # 投递失败的重试次数（P1-13），避免通道永久故障时无限重试
+        self._retries: dict[int, int] = {}
+        self.max_retries = 3
 
     # ---------- 主入口 ----------
 
@@ -360,9 +386,18 @@ class AlertDispatcher:
                  now: datetime | None = None) -> dict[str, bool]:
         now = now or self._now()
         events = list(events)
-        if not events:
-            return {}
         if self._in_quiet_hours(now):
+            # 免打扰不是丢弃：先记下来，等窗口结束补发（P1-12）
+            self._defer(events)
+            return {}
+        if self._deferred:
+            # 合并免打扰期间暂存的事件与新一轮事件，按 alert_id 去重，避免重复补发
+            merge: dict[Any, AlertEvent] = {self._retry_key(e): e for e in self._deferred}
+            for e in events:
+                merge[self._retry_key(e)] = e
+            events = list(merge.values())
+            self._deferred = []
+        if not events:
             return {}
         pending = [e for e in events if not self._throttled(e, now)]
         if not pending:
@@ -376,8 +411,18 @@ class AlertDispatcher:
                 if channel.send(e):
                     ok = True
             result[name] = ok
+        delivered = any(result.values())
         for e in pending:
-            self._last_sent[(e.peer_id, e.level.value, e.kind or "")] = now
+            key = self._retry_key(e)
+            if delivered:
+                self._last_sent[self._cooldown_key(e)] = now
+                self._retries.pop(key, None)
+            else:
+                # 全部通道失败：不写冷却、留待下一轮重试（P1-13）
+                attempts = self._retries.get(key, 0) + 1
+                self._retries[key] = attempts
+                if attempts <= self.max_retries:
+                    self._defer([e])
             if self.db is not None and e.alert_id is not None:
                 try:
                     self.db.update_alert_channels(e.alert_id, result)
@@ -385,14 +430,39 @@ class AlertDispatcher:
                     pass
         return result
 
+    def _retry_key(self, event: AlertEvent) -> Any:
+        """重试/去重键：额度告警优先用 alert_logs.id；其余用账号+peer+档位+类型。"""
+        return event.alert_id if event.alert_id is not None else self._cooldown_key(event)
+
+    def flush_deferred(self, now: datetime | None = None) -> dict[str, bool]:
+        """补发免打扰期间暂存的额度告警；应在窗口结束后由轮询调用。"""
+        if not self._deferred or self._in_quiet_hours(now or self._now()):
+            return {}
+        return self.dispatch([])
+
+    def _defer(self, events: Iterable[AlertEvent]) -> None:
+        for event in events:
+            # 资金事件没有 alert_id，`dispatch_money_events` 失败时本就不会标记，
+            # 下一轮会重新读取并派发，这里再存一份会导致重复提醒。
+            if event.is_money_event():
+                continue
+            key = self._retry_key(event)
+            if any(self._retry_key(d) == key for d in self._deferred):
+                continue
+            self._deferred.append(event)
+
     def channel_status(self) -> dict[str, str]:
         return {name: ch.status() for name, ch in self.channels.items()}
 
     # ---------- 抑制规则 ----------
 
+    @staticmethod
+    def _cooldown_key(event: AlertEvent) -> tuple[str, str, str, str]:
+        """冷却键必须带 account_id（P1-11）：不同账号的同名 peer 是两回事。"""
+        return (event.account_id, event.peer_id, event.level.value, event.kind or "")
+
     def _throttled(self, event: AlertEvent, now: datetime) -> bool:
-        key = (event.peer_id, event.level.value, event.kind or "")
-        last = self._last_sent.get(key)
+        last = self._last_sent.get(self._cooldown_key(event))
         if last is None:
             return False
         return (now - last).total_seconds() < max(self.config.cooldown_seconds, 0)

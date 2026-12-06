@@ -257,6 +257,69 @@ def test_quiet_hours_suppress_all_channels():
     assert day.dispatch([event()])["desktop"] is True
 
 
+def test_quiet_hours_events_are_flushed_after_window():
+    """P1-12：免打扰不是永久丢弃，窗口结束后补发一次。"""
+    calls: list = []
+    hub = AlertHub()
+    cfg = AlertConfig(quiet_hours=[23, 7])
+    night = datetime(2026, 10, 12, 23, 30, tzinfo=TZ)
+    morning = datetime(2026, 10, 13, 8, 0, tzinfo=TZ)
+    now = {"value": night}
+    d = AlertDispatcher(_channels(calls, hub), config=cfg, now_fn=lambda: now["value"])
+    assert d.dispatch([event()]) == {}
+    assert calls == []
+
+    now["value"] = morning
+    assert d.flush_deferred()["desktop"] is True
+    assert len(calls) == 1
+    # 补发后不重复
+    assert d.flush_deferred() == {}
+    assert len(calls) == 1
+
+
+def test_failed_channel_is_retried_next_round():
+    """P1-13：通道全失败不写冷却，下一轮应真正重试。"""
+    attempts = {"n": 0}
+
+    def flaky(title, message):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("SMTP 临时故障")
+
+    hub = AlertHub()
+    cfg = AlertConfig()
+    channels = {"desktop": DesktopChannel(cfg, notify_fn=flaky),
+                "dashboard": DashboardChannel(cfg, hub)}
+    d = AlertDispatcher(channels, config=cfg)
+    # 先让桌面失败，且关闭大屏通道，确保全通道失败
+    channels["dashboard"].config = AlertConfig(dashboard_enabled=False)
+    first = d.dispatch([event()])
+    assert first["desktop"] is False and first["dashboard"] is False
+
+    channels["dashboard"].config = cfg
+    second = d.dispatch([event()])
+    assert second["desktop"] is True
+    assert attempts["n"] == 2
+
+
+def test_cooldown_is_scoped_by_account():
+    """P1-11：不同账号的同名 peer 不共享冷却。"""
+    calls: list = []
+    hub = AlertHub()
+    d = AlertDispatcher(_channels(calls, hub), config=AlertConfig(cooldown_seconds=300),
+                        now_fn=lambda: NOW)
+
+    def ev(account: str) -> AlertEvent:
+        return AlertEvent(account_id=account, peer_id="same_peer", level=AlertLevel.WARN,
+                          used=900, limit=1000, ratio=0.9)
+
+    assert d.dispatch([ev("accA")])["desktop"] is True
+    assert d.dispatch([ev("accB")])["desktop"] is True
+    assert len(calls) == 2
+    # 同账号同 peer 仍然被冷却
+    assert d.dispatch([ev("accA")]) == {}
+
+
 def test_dispatcher_channel_status():
     calls: list = []
     hub = AlertHub()

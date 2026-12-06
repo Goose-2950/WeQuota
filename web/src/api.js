@@ -75,6 +75,8 @@ export const api = {
 
   // 多微信号 / 采集器（M7）
   accounts: () => getJSON('/api/accounts'),
+  refreshProfile: (accountId = '') =>
+    postJSON(`/api/accounts/refresh-profile${accountId ? `?account_id=${encodeURIComponent(accountId)}` : ''}`),
   mergeAccounts: (payload) => postJSON('/api/accounts/merge', {
     confirm: true,
     ...payload
@@ -111,22 +113,47 @@ export const api = {
   report: (period = 'week', peerId = '') =>
     getJSON(`/api/stats/report?period=${period}${peerId ? `&peer_id=${peerId}` : ''}`),
 
-  alerts: (limit = 30) => getJSON(`/api/alerts?limit=${limit}`),
-  alertStatus: () => getJSON('/api/alerts/status')
+  alerts: (limit = 30, accountId = '') =>
+    getJSON(`/api/alerts?limit=${limit}${accountId ? `&account_id=${encodeURIComponent(accountId)}` : ''}`),
+  alertStatus: () => getJSON('/api/alerts/status'),
+  wsTicket: () => postJSON('/api/ws-ticket')
 }
 
-/** 连接告警 WebSocket：连上先收到历史回放，之后实时推送。 */
-export function connectAlerts(onMessage, onStatus) {
+/** 连接告警 WebSocket：连上先收到历史回放，之后实时推送。
+ *
+ * 鉴权用一次性短票据（POST /api/ws-ticket），不把长期 token 放进 URL，
+ * 避免访问日志/浏览器历史泄漏。未启用鉴权时直接连接。
+ */
+export function connectAlerts(onMessage, onStatus, accountId = '') {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
   let ws = null
   let closed = false
   let retry = 0
 
-  function open() {
+  function queryString(params) {
+    const qs = new URLSearchParams(params).toString()
+    return qs ? `?${qs}` : ''
+  }
+
+  async function ticket() {
+    if (!auth.get()) return ''
+    try {
+      const res = await api.wsTicket()
+      return res?.ticket || ''
+    } catch {
+      return ''
+    }
+  }
+
+  async function open() {
     if (closed) return
-    const token = auth.get()
-    const query = token ? `?token=${encodeURIComponent(token)}` : ''
-    ws = new WebSocket(`${proto}://${location.host}/ws/alerts${query}`)
+    const params = {}
+    const t = await ticket()
+    if (t) params.ticket = t
+    const acct = accountId || account.get()
+    if (acct) params.account_id = acct
+    if (closed) return
+    ws = new WebSocket(`${proto}://${location.host}/ws/alerts${queryString(params)}`)
     ws.onopen = () => {
       retry = 0
       onStatus?.('connected')

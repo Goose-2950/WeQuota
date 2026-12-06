@@ -237,6 +237,9 @@ class SyncWorker:
                 active=True, stage="evaluating", message="额度与提醒评估", percent=97)
             events = self.quota.run_pending()
             result.alerts = list(events)
+            if self.dispatcher is not None:
+                # 先补发免打扰期间暂存的事件，再派发本轮新事件（P1-12）
+                self.dispatcher.flush_deferred()
             if events and self.dispatcher is not None:
                 self.dispatcher.dispatch(events)
             if self.dispatcher is not None:

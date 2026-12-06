@@ -125,3 +125,43 @@ def test_stats_endpoints_on_empty_db(tmp_path):
     series = client.get("/api/stats/timeseries").json()["items"]
     assert series and all(i["tokens"] == 0 for i in series)
     assert client.get("/api/stats/by-type").json()["items"] == []
+
+
+def test_summary_alert_count_is_not_capped_at_1000(env):
+    """P1-7：alerts 应统计真实条数，而不是最近 1000 条的长度。"""
+    from datetime import datetime, timezone
+
+    db = env["db"]
+    now = datetime.now(timezone.utc)
+    conn = db._connect()
+    conn.executemany(
+        "INSERT INTO alert_logs (account_id, peer_id, level, used_tokens, limit_tokens, "
+        "window_start, created_at) VALUES (?,?,?,?,?,?,?)",
+        [("wxid_demo", "p1", "warn", 900, 1000, None, now.isoformat())
+         for _ in range(1500)],
+    )
+    conn.commit()
+    conn.close()
+
+    summary = env["client"].get("/api/stats/summary", params={"days": 7}).json()
+    assert summary["alerts"] == 1500
+
+
+def test_summary_alert_count_follows_window(env):
+    """P1-7：告警数按当前统计窗口过滤。"""
+    from datetime import datetime, timedelta, timezone
+
+    db = env["db"]
+    now = datetime.now(timezone.utc).isoformat()
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    conn = db._connect()
+    conn.executemany(
+        "INSERT INTO alert_logs (account_id, peer_id, level, used_tokens, limit_tokens, "
+        "window_start, created_at) VALUES (?,?,?,?,?,?,?)",
+        [("wxid_demo", "p1", "warn", 900, 1000, None, now),
+         ("wxid_demo", "p1", "warn", 900, 1000, None, old)],
+    )
+    conn.commit()
+    conn.close()
+
+    assert env["client"].get("/api/stats/summary", params={"days": 7}).json()["alerts"] == 1

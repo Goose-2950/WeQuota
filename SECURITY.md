@@ -19,7 +19,14 @@ authorization code and access token).
 ## Threat model
 
 - The app binds to `127.0.0.1` by default.
-- If `app.auth_token` is configured, API requests require a bearer token.
+- If `app.auth_token` is configured, API requests require an
+  `Authorization: Bearer <token>` header. Tokens in the query string (`?token=`)
+  are rejected: they leak into access logs, browser history, and proxies.
+- The dashboard WebSocket authenticates with a one-time ticket from
+  `POST /api/ws-ticket` (valid ~60 seconds, single use), so the long-lived token
+  never appears in a URL.
+- Responses carry `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  and a restrictive `Content-Security-Policy`.
 - WeUI / Vue render local data; no third-party analytics or telemetry are bundled.
 - Real-time collection depends on an external `wechat-cli`; review and trust that
   tool separately.

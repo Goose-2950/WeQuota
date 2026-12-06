@@ -142,7 +142,7 @@ class AppConfig:
 
     # /api/ingest/mock 演示数据入口。接入真实采集后可关掉，避免误触污染真实统计
     allow_mock_ingest: bool = True
-    # 大屏/ API 访问令牌；留空 = 不启用鉴权。启用后 API 需 Bearer，WS 需 ?token=
+    # 大屏/ API 访问令牌；留空 = 不启用鉴权。启用后 API 需 Bearer，WS 需一次性 ticket
     auth_token: str = ""
     # 允许跨域访问的来源列表；留空 = 仅同源（默认最安全）。支持显式 "*"
     cors_origins: list[str] = field(default_factory=list)

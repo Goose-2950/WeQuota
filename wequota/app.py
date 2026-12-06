@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
+import secrets
 import sys
+import threading
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -83,6 +87,47 @@ def _token_matches(provided: str | None, expected: str) -> bool:
     return hmac.compare_digest(str(provided), str(expected))
 
 
+DEFAULT_TICKET_TTL_S = 60
+
+
+class WsTicketStore:
+    """WebSocket 一次性短票据。
+
+    浏览器 WebSocket API 无法自定义 `Authorization` 头，过去只能把长期 token
+    放进 `?token=`，会进入访问日志/浏览器历史。这里改为：HTTP 侧用 Bearer 换一
+    张几十秒有效的一次性票据，WS 连接成功后立即作废。
+    """
+
+    def __init__(self, ttl_s: float = DEFAULT_TICKET_TTL_S) -> None:
+        self.ttl_s = float(ttl_s)
+        self._items: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def issue(self) -> str:
+        ticket = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        with self._lock:
+            self._prune(now)
+            self._items[ticket] = now + self.ttl_s
+        return ticket
+
+    def consume(self, ticket: str | None) -> bool:
+        if not ticket:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune(now)
+            expires = self._items.pop(ticket, None)
+        return expires is not None and expires >= now
+
+    def _prune(self, now: float) -> None:
+        for key in [k for k, exp in self._items.items() if exp < now]:
+            self._items.pop(key, None)
+
+
+log = logging.getLogger("wequota.app")
+
+
 def create_app(
     db: Database | None = None,
     dispatcher: AlertDispatcher | None = None,
@@ -120,12 +165,23 @@ def create_app(
         CORSMiddleware, allow_origins=cors_origins, allow_methods=["*"], allow_headers=["*"]
     )
 
+    tickets = WsTicketStore()
+
     @app.middleware("http")
     async def _auth_guard(request: Request, call_next):
         if (auth_token and request.method != "OPTIONS"
                 and request.url.path.startswith("/api/")):
-            provided = (_bearer_token(request.headers.get("authorization"))
-                        or request.query_params.get("token", ""))
+            # P1-1：只接受 Authorization 头。查询串里的 token 会进入访问日志、
+            # 浏览器历史和代理日志，明确拒绝并提示改用 Bearer。
+            if request.query_params.get("token"):
+                log.warning("拒绝使用 ?token= 的 API 请求（已废弃）：%s", request.url.path)
+                return JSONResponse(
+                    {"detail": "访问令牌请放在 Authorization: Bearer <token> 头里，"
+                               "不要使用 ?token= 查询参数"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            provided = _bearer_token(request.headers.get("authorization"))
             if not _token_matches(provided, auth_token):
                 return JSONResponse(
                     {"detail": "未授权：请提供访问令牌"},
@@ -134,9 +190,32 @@ def create_app(
                 )
         return await call_next(request)
 
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; "
+            "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; "
+            "frame-ancestors 'none'",
+        )
+        return response
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {"status": "ok", "service": "WeQuota", "version": __version__}
+
+    @app.post("/api/ws-ticket")
+    def issue_ws_ticket() -> dict[str, Any]:
+        """换取 WebSocket 一次性短票据（默认 60 秒、用一次即失效）。
+
+        浏览器 WebSocket 无法带自定义头，前端先用 Bearer 换票据，再 `?ticket=` 连接，
+        避免把长期访问令牌暴露在 URL 与访问日志里。
+        """
+        return {"ticket": tickets.issue(), "expires_in": int(tickets.ttl_s)}
 
     whisper_config = whisper_config or (load_whisper_config(config_path) if config_path
                                         else WhisperConfig())
@@ -212,27 +291,30 @@ def create_app(
         return {"alerts": [e.model_dump(mode="json") for e in events], "delivered": delivered}
 
     @app.post("/api/ingest/mock")
-    def ingest_mock(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, Any]:
+    def ingest_mock(account_id: str | None = None) -> dict[str, Any]:
         """演示数据入口：用 mock 采集器驱动链路（未接入 wechat-cli 时使用）。
 
         接入真实采集后可关掉（config.json → app.allow_mock_ingest = false），
-        避免误触把演示数据写进真实统计。
+        避免误触把演示数据写进真实统计。不传账号时落到应用默认账号（P1-15）。
         """
         if not app_config.allow_mock_ingest:
             raise HTTPException(
                 status_code=403,
                 detail="演示数据入口已关闭（config.json → app.allow_mock_ingest = false）",
             )
-        inserted = Ingestor(db, account_id=account_id).run(MockCollector(account_id=account_id))
+        account = account_of(account_id)
+        inserted = Ingestor(db, account_id=account).run(MockCollector(account_id=account))
         metered = pipeline.run_until_drained()
-        events = engine_for(account_id).run_pending()
+        events = engine_for(account).run_pending()
         return {"inserted": inserted, "metered": metered,
                 "messages": db.count_messages(), **_run_quota(events)}
 
     @app.post("/api/meter/run")
-    def run_metering() -> dict[str, Any]:
+    def run_metering(account_id: str | None = None) -> dict[str, Any]:
+        """手动计量：流水线跨账号计量，额度评估只落到请求账号（P1-15）。"""
         metered = pipeline.run_until_drained()
-        return {"metered": metered, **_run_quota(quota.run_pending())}
+        engine = engine_for(account_of(account_id))
+        return {"metered": metered, **_run_quota(engine.run_pending())}
 
     # ---------------- M9 备份导入器 ----------------
 
@@ -273,12 +355,17 @@ def create_app(
 
     # ---------------- M7 采集 / 同步 / 多账号 ----------------
 
-    def _accounts_payload() -> list[dict[str, Any]]:
-        """补充本机资料后的账号列表。"""
+    def _refresh_profiles(account_ids: list[str] | None = None) -> list[dict[str, Any]]:
+        """探测本机账号资料并写库；只在显式刷新或启动任务里调用。
+
+        读取 `~/.wechat-cli` 与 contact.db 属于磁盘 IO，不能放在 GET 请求里，
+        否则缓存/重试/并发会把写操作放大并阻塞请求（P1-3）。
+        """
         items = db.list_accounts()
+        if account_ids:
+            wanted = set(account_ids)
+            items = [i for i in items if i.get("account_id") in wanted]
         for item in items:
-            if item.get("wechat_id") and item.get("stable_id") and item.get("avatar_url"):
-                continue
             profile = detect_profile(item["account_id"])
             if not profile:
                 continue
@@ -296,9 +383,19 @@ def create_app(
 
     @app.get("/api/accounts")
     def list_accounts() -> dict[str, Any]:
-        """库里出现过的微信账号（多微信号隔离，大屏可切换）。"""
-        return {"items": _accounts_payload(),
+        """库里出现过的微信账号（多微信号隔离，大屏可切换）。
+
+        纯读接口：资料为空时前端用 account_id 兜底；需要补全头像/昵称请调用
+        `POST /api/accounts/refresh-profile`。
+        """
+        return {"items": db.list_accounts(),
                 "default": app.state.default_account_id}
+
+    @app.post("/api/accounts/refresh-profile")
+    def refresh_account_profile(account_id: str | None = None) -> dict[str, Any]:
+        """显式刷新账号资料（读本机 wechat-cli 配置）；GET /api/accounts 不再写库。"""
+        ids = [account_id] if account_id else None
+        return {"items": _refresh_profiles(ids)}
 
     @app.post("/api/accounts/merge")
     def merge_accounts(req: MergeAccountsRequest) -> dict[str, Any]:
@@ -308,7 +405,7 @@ def create_app(
         """
         if not req.confirm:
             raise HTTPException(status_code=400, detail="合并账号需要 confirm=true")
-        items = _accounts_payload()
+        items = _refresh_profiles()
         if req.account_ids:
             # 方案 A 的手动确认：允许用户选择无法由当前缓存自动识别的旧别名。
             wanted = set(req.account_ids)
@@ -335,24 +432,33 @@ def create_app(
             )
         target_id = target["account_id"]
         sources = [item["account_id"] for item in group if item["account_id"] != target_id]
-        result = db.merge_accounts(sources, target_id)
-        # 重新按消息计算 target 的额度用量；合并后的历史事件不再重复提醒。
-        engine = engine_for(target_id)
-        engine.run_pending()
-        sync_worker.quota = engine
-        sync_worker.account_id = target_id
-        if hasattr(sync_worker.collector, "account_id"):
-            sync_worker.collector.account_id = target_id
-        app.state.default_account_id = target_id
-        collector_config.account_id = target_id
-        if config_path:
-            save_values(config_path, app.state.settings_bundle, CONFIG_SCHEMA_VERSION)
+        # P1-5：合并会迁移 account_id 与游标，必须避免同步线程同时写库。
+        was_running = sync_worker.is_alive()
+        if was_running:
+            sync_worker.stop()
+        try:
+            result = db.merge_accounts(sources, target_id)
+            # 重新按消息计算 target 的额度用量；合并后的历史事件不再重复提醒。
+            engine = engine_for(target_id)
+            engine.run_pending()
+            sync_worker.quota = engine
+            sync_worker.account_id = target_id
+            if hasattr(sync_worker.collector, "account_id"):
+                sync_worker.collector.account_id = target_id
+            app.state.default_account_id = target_id
+            collector_config.account_id = target_id
+            if config_path:
+                save_values(config_path, app.state.settings_bundle, CONFIG_SCHEMA_VERSION)
+        finally:
+            if was_running:
+                sync_worker.start()
         return {
             "ok": True,
             "target": target_id,
             "merged": result["sources"],
             "messages_moved": result["messages"],
-            "accounts": _accounts_payload(),
+            "accounts": db.list_accounts(),
+            "sync_paused": was_running,
         }
 
     @app.get("/api/collector/status")
@@ -417,8 +523,8 @@ def create_app(
 
     @app.get("/api/alerts")
     def list_alerts(account_id: str | None = None, limit: int = 50) -> dict[str, Any]:
-        """告警历史（含各通道投递回执）。"""
-        return {"items": db.recent_alerts(account_id=account_id, limit=limit)}
+        """告警历史（含各通道投递回执）；不传账号时只返回默认账号（P1-10）。"""
+        return {"items": db.recent_alerts(account_id=account_of(account_id), limit=limit)}
 
     @app.get("/api/alerts/status")
     def alert_status() -> dict[str, Any]:
@@ -462,17 +568,28 @@ def create_app(
 
     @app.websocket("/ws/alerts")
     async def ws_alerts(ws: WebSocket) -> None:
-        """数据大屏长连接：连上先回放最近告警，之后实时推送。"""
+        """数据大屏长连接：连上先回放最近告警，之后实时推送。
+
+        鉴权顺序：一次性 `?ticket=`（推荐）→ `Authorization: Bearer`（非浏览器客户端）。
+        旧的 `?token=` 已废弃：长期令牌进 URL 会泄漏到日志与历史记录，直接拒绝。
+        """
         if auth_token:
-            provided = (ws.query_params.get("token", "")
-                        or _bearer_token(ws.headers.get("authorization")))
-            if not _token_matches(provided, auth_token):
+            if ws.query_params.get("token"):
+                log.warning("拒绝使用 ?token= 的 WebSocket 连接（已废弃）")
+                await ws.close(code=1008)
+                return
+            ticket_ok = tickets.consume(ws.query_params.get("ticket"))
+            bearer_ok = _token_matches(
+                _bearer_token(ws.headers.get("authorization")), auth_token)
+            if not (ticket_ok or bearer_ok):
                 await ws.close(code=1008)
                 return
         await ws.accept()
-        queue = hub.subscribe()
+        # P1-10：连接时绑定账号；不传时按默认账号只推该账号告警
+        ws_account = ws.query_params.get("account_id") or app.state.default_account_id
+        queue = hub.subscribe(ws_account)
         try:
-            for item in hub.recent():
+            for item in hub.recent(ws_account):
                 await ws.send_json(item)
             while True:
                 item = await queue.get()
@@ -529,7 +646,7 @@ def create_app(
         start, end = _window(days)
         rows = db.iter_metered(account, start=start, end=end, peer_id=peer_id)
         data = summarize(rows, start=start, end=end)
-        data["alerts"] = len(db.recent_alerts(account_id=account, limit=1000))
+        data["alerts"] = db.count_alerts(account_id=account, start=start, end=end)
         return data
 
     @app.get("/api/stats/ranking")
@@ -616,7 +733,7 @@ def create_app(
         peer_id: str | None = None,
     ) -> dict[str, Any]:
         """已计量 token 总量（M5 大屏统计的雏形）。"""
-        return {"tokens": db.total_tokens(account_id or "wxid_demo", peer_id=peer_id)}
+        return {"tokens": db.total_tokens(account_of(account_id), peer_id=peer_id)}
 
     @app.get("/api/messages")
     def list_messages(

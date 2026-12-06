@@ -1,8 +1,12 @@
 <script setup>
 /** 实时告警：WeUI cells + WeUI toptips，GSAP 负责 toast 进出。 */
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, connectAlerts } from '../api'
 import { gsap, reduceMotion } from '../motion'
+
+const props = defineProps({
+  accountId: { type: String, default: '' }
+})
 
 const alerts = ref([])
 const toasts = ref([])
@@ -53,8 +57,20 @@ function closeToast(id) {
 }
 
 onMounted(async () => {
+  connect()
+})
+
+watch(() => props.accountId, (next, prev) => {
+  if (next !== prev) connect()
+})
+
+async function connect() {
+  disconnect?.()
+  alerts.value = []
+  status.value = 'connecting'
   try {
-    const data = await api.alerts(30)
+    // api.alerts 会自动带上当前账号，只取本账号历史（P1-10）
+    const data = await api.alerts(30, props.accountId)
     alerts.value = data.items || []
   } catch {
     /* 历史读取失败不影响实时订阅 */
@@ -64,9 +80,10 @@ onMounted(async () => {
       push(msg)
       toast(msg)
     },
-    (s) => (status.value = s)
+    (s) => (status.value = s),
+    props.accountId
   )
-})
+}
 
 onBeforeUnmount(() => disconnect?.())
 

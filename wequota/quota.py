@@ -170,16 +170,37 @@ class QuotaEngine:
 
         if not rule.enabled:
             return []
-        # 额度变化后重置提醒标记，避免旧档位抑制新额度下的提醒
-        if old and int(old["limit_tokens"]) != rule.limit_tokens:
+        window_changed = bool(old) and self._window_changed(old, rule)
+        if window_changed:
+            # P1-9：窗口类型/自定义区间变化会改变用量主键，旧窗口的 token 不会
+            # 自动迁移到新窗口。清空该 peer 的用量并重置计量标记，下面 run_pending
+            # 会按消息重新累计到新窗口。
+            self.db.reset_quota_state(rule.account_id, rule.peer_id)
+        elif old and int(old["limit_tokens"]) != rule.limit_tokens:
+            # 额度变化后重置提醒标记，避免旧档位抑制新额度下的提醒
             window = resolve_window(rule, now)
             if window:
                 self._reset_alert_flags(rule.peer_id, window[0])
-        # 新规则/改额后，把此前未计入的历史消息补计进窗口
+        # 新规则/改额后，把此前未计入的历史消息补计进窗口。
+        # 只补计当前 peer：用户改 A 的额度不应顺带把 B 积压的消息计入并触发提醒（P1-6）。
         # 注意：补计过程本身就可能触发提醒，必须把事件带出去，否则会「记了日志却没投递」
-        events = self.run_pending(now=now)
+        events = self.run_pending(now=now, peer_id=rule.peer_id)
         events.extend(self._evaluate(rule, now))
         return events
+
+    @staticmethod
+    def _window_changed(old: dict[str, Any], rule: QuotaRule) -> bool:
+        """窗口定义是否变化（类型或自定义区间）——变了就要重建用量（P1-9）。"""
+        if old.get("window_type") != rule.window_type:
+            return True
+        if rule.window_type != "custom":
+            return False
+
+        def _norm(value: Any) -> str:
+            return _local(_coerce_datetime(value)).isoformat() if value else ""
+
+        return (_norm(old.get("custom_start")) != _norm(rule.custom_start)
+                or _norm(old.get("custom_end")) != _norm(rule.custom_end))
 
     def get_rule(self, peer_id: str) -> QuotaRule | None:
         row = self.db.get_rule(self.account_id, peer_id)
@@ -217,11 +238,13 @@ class QuotaEngine:
         return self._apply(row["peer_id"], row.get("peer_name", ""),
                            row.get("token_count") or 0, event_time, now)
 
-    def run_pending(self, limit: int = 500, now: datetime | None = None) -> list[AlertEvent]:
+    def run_pending(self, limit: int = 500, now: datetime | None = None,
+                    peer_id: str | None = None) -> list[AlertEvent]:
         """把当前账号中已具备额度条件的已计量消息批量处理（幂等）。
 
         只扫描「已有启用规则」或「无规则但开了默认额度」的联系人，
         无规则/停用规则的消息留在队列里，不会把扫描窗口占满。
+        `peer_id` 用于「保存单条规则时只补计该联系人」（P1-6）。
         """
         now = now or datetime.now().astimezone()
         events: list[AlertEvent] = []
@@ -229,6 +252,7 @@ class QuotaEngine:
         for row in self.db.pending_quota_messages(
             self.account_id, limit=limit,
             include_unruled=self.default_limit_tokens > 0,
+            peer_id=peer_id,
         ):
             events.extend(self.apply_metered(row, now=now))
             self.db.mark_quota_applied(row["id"])

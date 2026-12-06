@@ -379,13 +379,24 @@ class Database:
             conn.close()
         return [dict(r) for r in rows]
 
-    def reset_metering(self) -> int:
-        """清空计量结果与限额应用标记，用于「换模型/改系数后重算」。"""
+    def reset_metering(self, account_id: str | None = None) -> int:
+        """清空计量结果与限额用量，用于「换模型/改系数后重算」。
+
+        P1-14：只把消息的 `token_count` 清空是不够的——`quota_usage` 里的旧累计
+        还在，重新计量后会再累加一次，导致额度翻倍。这里在同一事务里一并清空
+        窗口用量与提醒标记；传 `account_id` 时只重算该账号。
+        """
         conn = self._connect()
         try:
-            cur = conn.execute(
-                "UPDATE messages SET token_count=NULL, meter_detail=NULL, quota_applied=0"
-            )
+            if account_id:
+                cur = conn.execute(
+                    "UPDATE messages SET token_count=NULL, meter_detail=NULL, quota_applied=0 "
+                    "WHERE account_id = ?", (account_id,))
+                conn.execute("DELETE FROM quota_usage WHERE account_id = ?", (account_id,))
+            else:
+                cur = conn.execute(
+                    "UPDATE messages SET token_count=NULL, meter_detail=NULL, quota_applied=0")
+                conn.execute("DELETE FROM quota_usage")
             conn.commit()
             return cur.rowcount
         finally:
@@ -488,6 +499,43 @@ class Database:
             conn.close()
         return dict(row) if row else None
 
+    def clear_usage(self, account_id: str, peer_id: str | None = None) -> None:
+        """删除窗口用量（可限定 peer）；P1-9 切换窗口类型后按消息重建。"""
+        conn = self._connect()
+        try:
+            if peer_id:
+                conn.execute(
+                    "DELETE FROM quota_usage WHERE account_id = ? AND peer_id = ?",
+                    (account_id, peer_id),
+                )
+            else:
+                conn.execute("DELETE FROM quota_usage WHERE account_id = ?", (account_id,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def reset_quota_state(self, account_id: str, peer_id: str) -> int:
+        """清空某 peer 的窗口用量并重置已计量标记，返回重置的消息数。
+
+        用于窗口类型/自定义区间变化后的重算（P1-9）：先清 `quota_usage`，
+        再把该 peer 的 `quota_applied` 置 0，由额度引擎重新累计。
+        """
+        conn = self._connect()
+        try:
+            conn.execute(
+                "DELETE FROM quota_usage WHERE account_id = ? AND peer_id = ?",
+                (account_id, peer_id),
+            )
+            cur = conn.execute(
+                "UPDATE messages SET quota_applied = 0 "
+                "WHERE account_id = ? AND peer_id = ? AND token_count IS NOT NULL",
+                (account_id, peer_id),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
+
     def mark_alerted(self, account_id: str, peer_id: str, window_start: datetime, level: str) -> None:
         field = "alerted_warn" if level == "warn" else "alerted_over"
         conn = self._connect()
@@ -550,8 +598,31 @@ class Database:
             out.append(d)
         return out
 
+    def count_alerts(self, account_id: str | None = None,
+                     start: datetime | None = None,
+                     end: datetime | None = None) -> int:
+        """真实告警条数（P1-7）：按账号与时间窗口用 COUNT(*)，不再受 recent_alerts 的 limit 影响。"""
+        sql = "SELECT COUNT(*) FROM alert_logs WHERE 1=1"
+        params: list[Any] = []
+        if account_id:
+            sql += " AND account_id = ?"
+            params.append(account_id)
+        if start:
+            sql += " AND created_at >= ?"
+            params.append(_utc_iso(start))
+        if end:
+            sql += " AND created_at <= ?"
+            params.append(_utc_iso(end))
+        conn = self._connect()
+        try:
+            row = conn.execute(sql, params).fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+
     def pending_quota_messages(self, account_id: str, limit: int = 500,
-                               include_unruled: bool = False) -> list[dict[str, Any]]:
+                               include_unruled: bool = False,
+                               peer_id: str | None = None) -> list[dict[str, Any]]:
         """某账号中「当前有额度可计入」的已计量消息。
 
         只返回两类消息：
@@ -562,6 +633,8 @@ class Database:
         其余消息留在待处理队列里，不标记 `quota_applied`，等规则建立或重新
         启用后再补计。这样既不会跨账号（P0-1），也不会让无规则/停用规则的
         消息把扫描窗口永久占满（P0-2、P0-8）。
+
+        `peer_id` 只取单个联系人的消息，用于「保存某条规则时只补计该 peer」（P1-6）。
         """
         sql = (
             "SELECT m.* FROM messages m WHERE m.account_id = ? "
@@ -571,13 +644,17 @@ class Database:
             "  OR (? AND NOT EXISTS (SELECT 1 FROM quota_rules r"
             "                        WHERE r.account_id = m.account_id"
             "                          AND r.peer_id = m.peer_id))"
-            ") ORDER BY m.timestamp ASC, m.id ASC LIMIT ?"
+            ")"
         )
+        params: list[Any] = [account_id, 1 if include_unruled else 0]
+        if peer_id:
+            sql += " AND m.peer_id = ?"
+            params.append(peer_id)
+        sql += " ORDER BY m.timestamp ASC, m.id ASC LIMIT ?"
+        params.append(limit)
         conn = self._connect()
         try:
-            rows = conn.execute(
-                sql, (account_id, 1 if include_unruled else 0, limit)
-            ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         finally:
             conn.close()
         return [dict(r) for r in rows]

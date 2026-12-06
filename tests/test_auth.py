@@ -27,7 +27,7 @@ def test_auth_disabled_by_default(make_client):
     assert client.get("/api/health").status_code == 200
 
 
-def test_api_requires_bearer_or_query_token(make_client):
+def test_api_requires_bearer_token(make_client):
     client = make_client(auth_token=TOKEN)
 
     denied = client.get("/api/health")
@@ -36,7 +36,22 @@ def test_api_requires_bearer_or_query_token(make_client):
 
     assert client.get("/api/health", headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
     assert client.get("/api/health", headers={"Authorization": "Bearer wrong"}).status_code == 401
-    assert client.get(f"/api/health?token={TOKEN}").status_code == 200
+
+
+def test_query_token_is_rejected(make_client):
+    """P1-1：长期令牌不允许走 URL，必须放 Authorization 头。"""
+    client = make_client(auth_token=TOKEN)
+    res = client.get(f"/api/health?token={TOKEN}")
+    assert res.status_code == 401
+    assert "Authorization" in res.json()["detail"]
+
+
+def test_security_headers_are_set(make_client):
+    client = make_client()
+    res = client.get("/api/health")
+    assert res.headers.get("x-content-type-options") == "nosniff"
+    assert res.headers.get("referrer-policy") == "no-referrer"
+    assert "frame-ancestors 'none'" in res.headers.get("content-security-policy", "")
 
 
 def test_healthz_and_dashboard_stay_open(make_client):
@@ -51,8 +66,28 @@ def test_websocket_requires_token(make_client):
         with client.websocket_connect("/ws/alerts"):
             pass
 
-    with client.websocket_connect(f"/ws/alerts?token={TOKEN}"):
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/alerts?token={TOKEN}"):
+            pass
+
+
+def test_websocket_accepts_one_time_ticket(make_client):
+    client = make_client(auth_token=TOKEN)
+    ticket = client.post("/api/ws-ticket",
+                         headers={"Authorization": f"Bearer {TOKEN}"}).json()["ticket"]
+    with client.websocket_connect(f"/ws/alerts?ticket={ticket}"):
         pass
+    # 票据只能用一次
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/alerts?ticket={ticket}"):
+            pass
+
+
+def test_ws_ticket_endpoint_requires_auth(make_client):
+    client = make_client(auth_token=TOKEN)
+    assert client.post("/api/ws-ticket").status_code == 401
+    assert client.post("/api/ws-ticket",
+                       headers={"Authorization": f"Bearer {TOKEN}"}).status_code == 200
 
 
 def test_cors_defaults_to_same_origin(make_client):

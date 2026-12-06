@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -168,7 +170,7 @@ SECTIONS: list[SectionSpec] = [
         FieldSpec("app.allow_mock_ingest", "演示数据入口", "toggle",
                   hint="关闭后 /api/ingest/mock 拒绝写入，避免误触污染真实统计"),
         FieldSpec("app.auth_token", "访问令牌", "secret", secret=True, needs_restart=True,
-                  hint="留空 = 不启用鉴权；启用后 API 需 Authorization: Bearer <token>，大屏会提示输入"),
+                  hint="留空 = 不启用鉴权；启用后 API 需 Authorization: Bearer <token>，大屏 WebSocket 自动换一次性票据"),
         FieldSpec("app.cors_origins", "跨域来源", "urls",
                   hint="逗号分隔，如 https://a.com；留空 = 仅同源；* = 允许所有（不推荐）"),
         FieldSpec("backup.enabled", "每日数据库快照", "toggle",
@@ -210,9 +212,28 @@ class SettingError(ValueError):
     """单个字段校验失败；message 直接给前端展示。"""
 
 
+def _coerce_bool(spec: FieldSpec, raw: Any) -> bool:
+    """严格布尔解析：`bool("false")` 为 True 会把「关闭」变成「开启」。
+
+    只接受显式的真/假写法；其它值报字段级错误，避免脚本或表单序列化静默反转开关。
+    """
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if raw in (0, 1):
+            return bool(raw)
+        raise SettingError(f"{spec.label}：请填 true/false 或 1/0")
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "on", "yes", "y"):
+        return True
+    if text in ("0", "false", "off", "no", "n", ""):
+        return False
+    raise SettingError(f"{spec.label}：请填 true/false 或 1/0")
+
+
 def _coerce(spec: FieldSpec, raw: Any) -> Any:
     if spec.type == "toggle":
-        return bool(raw)
+        return _coerce_bool(spec, raw)
     if spec.type in ("int", "number"):
         if isinstance(raw, bool) or raw is None or raw == "":
             raise SettingError(f"{spec.label}：请填数字")
@@ -303,7 +324,12 @@ def apply_values(
 
 def save_values(config_path: str | Path, bundle: dict[str, Any],
                 schema_version: int) -> None:
-    """把改动后的配置包写回 config.json（保留文件里已有的其它字段与段落）。"""
+    """把改动后的配置包写回 config.json（保留文件里已有的其它字段与段落）。
+
+    原子写：先写同目录临时文件 → flush+fsync → `os.replace` 覆盖。这样写到一半
+    断电/崩溃时，旧 `config.json` 仍然完整可解析（P1-4）；覆盖前还会把上一份
+    备份为 `config.json.bak`，给误填/写坏留一个恢复点。
+    """
     path = Path(config_path)
     data = dict(_read_config_file(path))
     for section, holder in bundle.items():
@@ -314,4 +340,15 @@ def save_values(config_path: str | Path, bundle: dict[str, Any],
         data[section] = current
     data["schema_version"] = schema_version
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    if path.exists():
+        try:
+            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        except OSError:
+            pass                      # 备份失败不影响主写入
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)

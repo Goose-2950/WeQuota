@@ -42,6 +42,48 @@ def test_accounts_endpoint_lists_ingested_accounts(db):
     assert a["last_message_at"]
 
 
+def test_accounts_get_has_no_side_effects(db, monkeypatch):
+    """P1-3：GET /api/accounts 只读，不探测资料、不写库。"""
+    import wequota.app as app_module
+
+    seed(db, "wxid_a")
+    calls = []
+
+    def fake_detect(account_id):
+        calls.append(account_id)
+        return {"display_name": "改过的名字", "wechat_id": "", "avatar_url": "",
+                "stable_id": ""}
+
+    monkeypatch.setattr(app_module, "detect_profile", fake_detect)
+    client = TestClient(create_app(db=db))
+
+    before = db._connect().execute(
+        "SELECT COUNT(*) FROM accounts").fetchone()[0]
+    items = client.get("/api/accounts").json()["items"]
+    after = db._connect().execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+
+    assert calls == []
+    assert before == after
+    assert all(i.get("display_name") != "改过的名字" for i in items)
+
+
+def test_refresh_profile_endpoint_writes_profiles(db, monkeypatch):
+    """P1-3：显式刷新接口才探测并写库。"""
+    import wequota.app as app_module
+
+    seed(db, "wxid_a")
+    monkeypatch.setattr(app_module, "detect_profile", lambda account_id: {
+        "display_name": "新昵称", "wechat_id": "alias_a",
+        "avatar_url": "http://img/a.png", "stable_id": "wxid_a"})
+    client = TestClient(create_app(db=db))
+
+    items = client.post("/api/accounts/refresh-profile",
+                        params={"account_id": "wxid_a"}).json()["items"]
+    assert items[0]["display_name"] == "新昵称"
+    rows = {r["account_id"]: r for r in db.list_accounts()}
+    assert rows["wxid_a"]["wechat_id"] == "alias_a"
+
+
 def test_collector_status_endpoint_reports_state(db):
     client = TestClient(create_app(db=db))
     body = client.get("/api/collector/status").json()
@@ -79,6 +121,48 @@ def test_sync_run_endpoint_ingests_once(db):
     assert body["inserted"] > 0
     assert body["metered"] > 0
     assert client.get("/api/sync/status").json()["polls"] == 1
+
+
+def test_merge_accounts_pauses_and_resumes_sync_thread(db):
+    """P1-5：合并期间暂停同步线程，完成后恢复原运行状态。"""
+    from wequota.collector.mock import MockCollector
+    from wequota.sync import SyncWorker
+
+    seed(db, "old", "wxid_alice")
+    seed(db, "new", "wxid_bob")
+    db.upsert_account("old", stable_id="stable")
+    db.upsert_account("new", stable_id="stable")
+
+    states = []
+
+    class FakeWorker(SyncWorker):
+        def __init__(self):
+            super().__init__(db, MockCollector(account_id="old", base_time=NOW),
+                             account_id="old")
+
+        def is_alive(self):
+            return self._state
+
+        def stop(self, timeout=5.0):
+            states.append("stop")
+            self._state = False
+
+        def start(self):
+            states.append("start")
+            self._state = True
+            return True
+
+        _state = True
+
+    worker = FakeWorker()
+    client = TestClient(create_app(db=db, sync_worker=worker))
+    body = client.post("/api/accounts/merge", json={
+        "confirm": True, "account_ids": ["old", "new"], "target_account_id": "new"}).json()
+
+    assert body["ok"] is True
+    assert body["sync_paused"] is True
+    assert states == ["stop", "start"]
+    assert worker.account_id == "new"
 
 
 def test_stats_can_be_scoped_per_account(db):

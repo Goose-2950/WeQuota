@@ -515,13 +515,20 @@ class Database:
             out.append(d)
         return out
 
-    def pending_quota_messages(self, limit: int = 500) -> list[dict[str, Any]]:
-        """已计量但尚未计入限额窗口的消息。"""
+    def pending_quota_messages(self, account_id: str,
+                               limit: int = 500) -> list[dict[str, Any]]:
+        """某账号已计量但尚未计入限额窗口的消息。
+
+        `account_id` 必填：额度规则与用量都按账号隔离，若这里跨账号取消息，
+        调用方会把别的账号的 token 计入当前账号窗口并标记 `quota_applied`，
+        属于不可逆的数据错误（见 docs/IMPROVEMENTS.md P0-1）。
+        """
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM messages WHERE token_count IS NOT NULL AND quota_applied = 0 "
-                "ORDER BY timestamp ASC LIMIT ?", (limit,)
+                "SELECT * FROM messages WHERE account_id = ? "
+                "AND token_count IS NOT NULL AND quota_applied = 0 "
+                "ORDER BY timestamp ASC LIMIT ?", (account_id, limit)
             ).fetchall()
         finally:
             conn.close()

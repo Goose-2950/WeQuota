@@ -269,3 +269,56 @@ def test_run_pending_counts_contacts_without_rule_when_default_set(db):
     engine = QuotaEngine(db, default_limit_tokens=1000)
     engine.run_pending(now=NOW)
     assert engine.usage("peer_a", now=NOW).used == 900
+
+
+# ---------- 多账号隔离（P0-1） ----------
+
+def _metered_msg(msg_id: str, tokens: int, account_id: str = "wxid_demo",
+                 peer_id: str = "peer_a") -> MessageEnvelope:
+    e = env(msg_id, NOW, tokens, peer_id=peer_id)
+    e.account_id = account_id
+    return e
+
+
+def test_run_pending_does_not_mix_accounts(db):
+    """A 账号评估时不能把 B 账号的待计消息计入 A 的窗口。"""
+    db.upsert_messages([
+        _metered_msg("a1", 100, account_id="accA"),
+        _metered_msg("b1", 200, account_id="accB"),
+    ])
+    engine_a = QuotaEngine(db, "accA", default_limit_tokens=10_000)
+    engine_b = QuotaEngine(db, "accB", default_limit_tokens=10_000)
+
+    engine_a.run_pending(now=NOW)
+    assert engine_a.usage("peer_a", now=NOW).used == 100
+    assert engine_b.usage("peer_a", now=NOW).used == 0
+
+    engine_b.run_pending(now=NOW)
+    assert engine_b.usage("peer_a", now=NOW).used == 200
+    assert engine_a.usage("peer_a", now=NOW).used == 100
+
+
+def test_run_pending_same_peer_two_accounts_is_isolated(db):
+    """同名 peer 在两个账号下各自独立累计，互不吞并。"""
+    for account, tokens in (("accA", 100), ("accB", 100)):
+        rule_obj = rule(account_id=account, peer_id="peer_a", limit_tokens=10_000)
+        QuotaEngine(db, account).set_rule(rule_obj, now=NOW)
+        db.upsert_messages([_metered_msg(f"{account}-1", tokens, account_id=account)])
+
+    engine_a = QuotaEngine(db, "accA")
+    engine_b = QuotaEngine(db, "accB")
+    engine_a.run_pending(now=NOW)
+    engine_b.run_pending(now=NOW)
+    assert engine_a.usage("peer_a", now=NOW).used == 100
+    assert engine_b.usage("peer_a", now=NOW).used == 100
+
+
+def test_run_pending_leaves_other_account_pending(db):
+    """A 处理完后，B 的消息仍是待处理状态，而不是被 A 顺手标记掉。"""
+    db.upsert_messages([
+        _metered_msg("a1", 100, account_id="accA"),
+        _metered_msg("b1", 100, account_id="accB"),
+    ])
+    QuotaEngine(db, "accA", default_limit_tokens=10_000).run_pending(now=NOW)
+    # accB 的消息没有被标记为已应用
+    assert [r["msg_id"] for r in db.pending_quota_messages("accB")] == ["b1"]

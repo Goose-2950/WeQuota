@@ -32,7 +32,7 @@
 
 | 优先级 | 问题 | 影响 |
 |--------|------|------|
-| P0 | `pending_quota_messages()` 未按 `account_id` 过滤 | 多账号时把别的账号消息计入当前账号额度 |
+| P0 | `pending_quota_messages()` 未按 `account_id` 过滤（已修复） | 多账号时把别的账号消息计入当前账号额度 |
 | P0 | `QuotaEngine.run_pending()` 在默认额度为 0 时被「无规则」消息永久占满 | 新规则/新账号的待计消息永远轮不到 |
 | P0 | 统计时间窗口用带时区的 ISO 字符串做 SQL 比较 | 跨时区窗口边界错位，日统计少算/多算 |
 | P0 | 前端保存额度用 `POST`，后端只注册 `PUT` | 额度弹窗保存返回 405，功能不可用 |
@@ -70,6 +70,8 @@
 ## 2. P0：数据正确性与功能可用性
 
 ### P0-1 配额待处理消息未按账号隔离
+
+> 状态：已修复（2026-12-06）。`pending_quota_messages(account_id, limit=)` 已按账号过滤，`QuotaEngine.run_pending()` 传入 `self.account_id`；回归测试见 `tests/test_storage.py::test_pending_quota_messages_is_account_scoped` 与 `tests/test_quota.py` 的多账号用例。
 
 **现状**
 

@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_time  ON messages (account_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_peer  ON messages (account_id, peer_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_quota ON messages (account_id, quota_applied, timestamp);
 
 CREATE TABLE IF NOT EXISTS quota_rules (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,6 +144,18 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat()
 
 
+def _utc_iso(dt: datetime) -> str:
+    """统一序列化为 UTC 文本，专用于消息事件时间与其查询边界。
+
+    消息可能来自采集器（UTC）或导入文件（任意 offset）。带 offset 的 ISO
+    字符串按字典序比较不会对齐绝对时间，因此写入与查询都先转成 UTC
+    （见 docs/IMPROVEMENTS.md P0-3）。
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
+
+
 def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
@@ -185,6 +198,28 @@ class Database:
         peer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(peer_cursor)").fetchall()}
         if "last_local_id" not in peer_cols:
             conn.execute("ALTER TABLE peer_cursor ADD COLUMN last_local_id INTEGER DEFAULT 0")
+        # P0-3：历史 timestamp 可能是本地 offset（导入）或 UTC（采集器）。
+        # SQLite 的 TEXT 比较不会对齐不同 offset，统一规范化为 UTC 文本。
+        # 用 meta 标记只跑一次，避免每次启动都全表扫描。
+        if conn.execute(
+            "SELECT 1 FROM meta WHERE key = 'messages_utc_normalized'"
+        ).fetchone() is None:
+            legacy = conn.execute(
+                "SELECT id, timestamp FROM messages "
+                "WHERE timestamp IS NOT NULL AND timestamp NOT LIKE '%+00:00'"
+            ).fetchall()
+            for row in legacy:
+                try:
+                    conn.execute(
+                        "UPDATE messages SET timestamp = ? WHERE id = ?",
+                        (_utc_iso(_parse_iso(row["timestamp"])), row["id"]),
+                    )
+                except ValueError:
+                    continue
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('messages_utc_normalized', ?)",
+                (_iso(datetime.now(timezone.utc)),),
+            )
 
     def upsert_messages(self, messages: Iterable[MessageEnvelope]) -> int:
         """批量入账，重复 (account_id, msg_id) 跳过。返回实际写入条数。"""
@@ -193,7 +228,7 @@ class Database:
         for m in messages:
             rows.append((
                 m.account_id, m.peer_id, m.peer_name, m.msg_id, m.direction,
-                m.msg_type, _iso(m.timestamp), now, m.text, m.media_path,
+                m.msg_type, _utc_iso(m.timestamp), now, m.text, m.media_path,
                 json.dumps(m.media_meta, ensure_ascii=False) if m.media_meta else None,
                 json.dumps(m.extra, ensure_ascii=False) if m.extra else None,
                 m.token_count,
@@ -237,10 +272,10 @@ class Database:
             params.append(peer_id)
         if start:
             sql += " AND timestamp >= ?"
-            params.append(_iso(start))
+            params.append(_utc_iso(start))
         if end:
             sql += " AND timestamp <= ?"
-            params.append(_iso(end))
+            params.append(_utc_iso(end))
         if msg_type:
             sql += " AND msg_type = ?"
             params.append(msg_type)
@@ -515,20 +550,33 @@ class Database:
             out.append(d)
         return out
 
-    def pending_quota_messages(self, account_id: str,
-                               limit: int = 500) -> list[dict[str, Any]]:
-        """某账号已计量但尚未计入限额窗口的消息。
+    def pending_quota_messages(self, account_id: str, limit: int = 500,
+                               include_unruled: bool = False) -> list[dict[str, Any]]:
+        """某账号中「当前有额度可计入」的已计量消息。
 
-        `account_id` 必填：额度规则与用量都按账号隔离，若这里跨账号取消息，
-        调用方会把别的账号的 token 计入当前账号窗口并标记 `quota_applied`，
-        属于不可逆的数据错误（见 docs/IMPROVEMENTS.md P0-1）。
+        只返回两类消息：
+
+        - 联系人已有**启用**的额度规则；
+        - 联系人没有规则，且调用方开启默认额度（`include_unruled=True`）。
+
+        其余消息留在待处理队列里，不标记 `quota_applied`，等规则建立或重新
+        启用后再补计。这样既不会跨账号（P0-1），也不会让无规则/停用规则的
+        消息把扫描窗口永久占满（P0-2、P0-8）。
         """
+        sql = (
+            "SELECT m.* FROM messages m WHERE m.account_id = ? "
+            "AND m.token_count IS NOT NULL AND m.quota_applied = 0 AND ("
+            "  EXISTS (SELECT 1 FROM quota_rules r WHERE r.account_id = m.account_id"
+            "          AND r.peer_id = m.peer_id AND r.enabled = 1)"
+            "  OR (? AND NOT EXISTS (SELECT 1 FROM quota_rules r"
+            "                        WHERE r.account_id = m.account_id"
+            "                          AND r.peer_id = m.peer_id))"
+            ") ORDER BY m.timestamp ASC, m.id ASC LIMIT ?"
+        )
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM messages WHERE account_id = ? "
-                "AND token_count IS NOT NULL AND quota_applied = 0 "
-                "ORDER BY timestamp ASC LIMIT ?", (account_id, limit)
+                sql, (account_id, 1 if include_unruled else 0, limit)
             ).fetchall()
         finally:
             conn.close()
@@ -557,10 +605,10 @@ class Database:
             params.append(peer_id)
         if start:
             sql += " AND timestamp >= ?"
-            params.append(_iso(start))
+            params.append(_utc_iso(start))
         if end:
             sql += " AND timestamp <= ?"
-            params.append(_iso(end))
+            params.append(_utc_iso(end))
         conn = self._connect()
         try:
             return int(conn.execute(sql, params).fetchone()[0])
@@ -573,12 +621,15 @@ class Database:
         start: datetime | None = None,
         end: datetime | None = None,
         peer_id: str | None = None,
-        limit: int = 50_000,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """取已计量的消息行（供统计聚合使用）。
 
         只返回 token_count 非空的行；时间过滤按事件时间。分桶/排序交给
         `wequota.stats`，避免 SQLite 的时区函数在跨平台下行为不一致。
+
+        `limit=None` 表示不截断（P0-5）：原来的 50000 默认值会在数据量大时
+        静默丢掉最新数据，使总览与报表偏小。需要限制内存时由调用方显式传值。
         """
         sql = ("SELECT id, peer_id, peer_name, msg_type, timestamp, token_count "
                "FROM messages WHERE account_id = ? AND token_count IS NOT NULL")
@@ -588,12 +639,14 @@ class Database:
             params.append(peer_id)
         if start:
             sql += " AND timestamp >= ?"
-            params.append(_iso(start))
+            params.append(_utc_iso(start))
         if end:
             sql += " AND timestamp <= ?"
-            params.append(_iso(end))
-        sql += " ORDER BY timestamp ASC LIMIT ?"
-        params.append(limit)
+            params.append(_utc_iso(end))
+        sql += " ORDER BY timestamp ASC, id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         conn = self._connect()
         try:
             rows = conn.execute(sql, params).fetchall()
@@ -624,8 +677,8 @@ class Database:
                    FROM messages
                    WHERE account_id = ? AND timestamp >= ? AND timestamp < ?
                    GROUP BY day ORDER BY day""",
-                (account_id, _iso(start - timedelta(days=1)),
-                 _iso(end + timedelta(days=1))),
+                (account_id, _utc_iso(start - timedelta(days=1)),
+                 _utc_iso(end + timedelta(days=1))),
             ).fetchall()
         finally:
             conn.close()
@@ -1055,7 +1108,7 @@ class Database:
             params.append(account_id)
         if since is not None:
             sql += " AND timestamp >= ?"
-            params.append(_iso(since))
+            params.append(_utc_iso(since))
         sql += " ORDER BY timestamp ASC LIMIT ?"
         params.append(limit)
         conn = self._connect()
@@ -1080,7 +1133,7 @@ class Database:
                 f"UPDATE messages SET money_alerted = 1 "
                 f"WHERE account_id = ? AND money_alerted = 0 "
                 f"AND msg_type IN ({placeholders}) AND timestamp < ?",
-                (account_id, *MONEY_TYPES, _iso(before)),
+                (account_id, *MONEY_TYPES, _utc_iso(before)),
             )
             conn.commit()
         finally:

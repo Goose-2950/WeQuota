@@ -83,3 +83,22 @@ def test_peers_endpoint(client):
     peers = client.get("/api/peers").json()["items"]
     names = {p["peer_id"] for p in peers}
     assert "wxid_alice" in names
+
+
+def test_messages_endpoint_defaults_to_default_account(db):
+    """P0-6：不带 account_id 时只返回默认账号，不跨账号泄露。"""
+    from wequota.contracts import MessageEnvelope
+
+    db.upsert_messages([
+        MessageEnvelope(account_id="accA", msg_id="a1", peer_id="peer_a",
+                        direction="recv", msg_type="text", timestamp=NOW, text="a"),
+        MessageEnvelope(account_id="accB", msg_id="b1", peer_id="peer_b",
+                        direction="recv", msg_type="text", timestamp=NOW, text="b"),
+    ])
+    client = TestClient(create_app(db=db, account_id="accA"))
+    items = client.get("/api/messages").json()["items"]
+    assert {i["account_id"] for i in items} == {"accA"}
+
+    # 显式传其它账号仍可查询该账号
+    other = client.get("/api/messages", params={"account_id": "accB"}).json()["items"]
+    assert {i["account_id"] for i in other} == {"accB"}

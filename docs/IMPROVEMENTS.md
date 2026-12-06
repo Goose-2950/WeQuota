@@ -33,13 +33,13 @@
 | 优先级 | 问题 | 影响 |
 |--------|------|------|
 | P0 | `pending_quota_messages()` 未按 `account_id` 过滤（已修复） | 多账号时把别的账号消息计入当前账号额度 |
-| P0 | `QuotaEngine.run_pending()` 在默认额度为 0 时被「无规则」消息永久占满 | 新规则/新账号的待计消息永远轮不到 |
-| P0 | 统计时间窗口用带时区的 ISO 字符串做 SQL 比较 | 跨时区窗口边界错位，日统计少算/多算 |
-| P0 | 前端保存额度用 `POST`，后端只注册 `PUT` | 额度弹窗保存返回 405，功能不可用 |
-| P0 | `iter_metered()` 默认 `LIMIT 50000` 静默截断 | 大数据量下总览/报表只统计最早的一部分 |
-| P0 | `/api/messages` 不传 `account_id` 时返回所有账号 | 多账号数据隔离失效，存在串号展示风险 |
-| P0 | 前端删除额度规则不带 `account_id` | 多账号时会误删默认账号的规则 |
-| P0 | 规则停用期间的消息被永久标记为已应用 | 重新启用后用量仍为 0，token 丢失 |
+| P0 | `QuotaEngine.run_pending()` 在默认额度为 0 时被「无规则」消息永久占满（已修复） | 新规则/新账号的待计消息永远轮不到 |
+| P0 | 统计时间窗口用带时区的 ISO 字符串做 SQL 比较（已修复） | 跨时区窗口边界错位，日统计少算/多算 |
+| P0 | 前端保存额度用 `POST`，后端只注册 `PUT`（已修复） | 额度弹窗保存返回 405，功能不可用 |
+| P0 | `iter_metered()` 默认 `LIMIT 50000` 静默截断（已修复） | 大数据量下总览/报表只统计最早的一部分 |
+| P0 | `/api/messages` 不传 `account_id` 时返回所有账号（已修复） | 多账号数据隔离失效，存在串号展示风险 |
+| P0 | 前端删除额度规则不带 `account_id`（已修复） | 多账号时会误删默认账号的规则 |
+| P0 | 规则停用期间的消息被永久标记为已应用（已修复） | 重新启用后用量仍为 0，token 丢失 |
 | P1 | 设置接口把字符串 `"false"` 解析成 `True` | 非浏览器客户端或脚本可能改错开关 |
 | P1 | 访问令牌支持 `?token=`，且默认为空 | 令牌可能进入访问日志；默认无鉴权 |
 | P1 | `GET /api/accounts` 内探测资料并写库 | GET 有副作用，且可能阻塞请求 |
@@ -108,6 +108,8 @@ ORDER BY timestamp ASC LIMIT ?
 
 ### P0-2 `run_pending()` 在默认额度为 0 时被无规则消息永久占满
 
+> 状态：已修复（2026-12-06）。采用方案 A：`pending_quota_messages()` 用 `EXISTS` 只取「已有启用规则」或（开了默认额度时）「无规则」的联系人消息，无规则/停用规则的消息留在队列但不再占用扫描窗口；同时新增 `(account_id, quota_applied, timestamp)` 索引。回归测试见 `tests/test_quota.py::test_unruled_messages_do_not_starve_ruled_peer`、`test_default_limit_scans_unruled_messages`。
+
 **现状**
 
 `run_pending(limit=500)` 每次取最早的 500 条待计消息。没有规则且 `default_limit_tokens <= 0` 的联系人会被 `continue` 跳过，但**不会标记为已处理**：
@@ -143,6 +145,8 @@ if self.get_rule(row["peer_id"]) is None and self.default_limit_tokens <= 0:
 ---
 
 ### P0-3 统计时间窗口跨时区比较错误
+
+> 状态：已修复（2026-12-06）。新增 `storage._utc_iso()`：消息事件时间与其查询边界一律规范化为 UTC 文本；`init()` 的一次性迁移会把旧库中非 `+00:00` 的 timestamp 转成 UTC（用 `meta.messages_utc_normalized` 标记只跑一次）。回归测试见 `tests/test_storage.py` 的「时间基准」用例。
 
 **现状**
 
@@ -187,6 +191,8 @@ SQLite 的 TEXT 比较是字典序，`+08:00` 与 `+00:00` 不会按绝对时间
 
 ### P0-4 额度规则保存接口方法不一致
 
+> 状态：已修复（2026-12-06）。前端 `web/src/api.js` 的 `setRule` 改用 `sendJSON(..., 'PUT')`，与后端 `PUT /api/quota/rules` 一致。回归测试见 `tests/test_quota_api.py::test_frontend_method_saves_rule`。
+
 **现状**
 
 - 后端只注册了 `PUT /api/quota/rules`：`wequota/app.py:490`。
@@ -214,6 +220,8 @@ SQLite 的 TEXT 比较是字典序，`+08:00` 与 `+00:00` 不会按绝对时间
 ---
 
 ### P0-5 `iter_metered()` 静默截断
+
+> 状态：已修复（2026-12-06）。`iter_metered(limit=None)` 默认不截断，显式传 `limit` 仍生效；排序补充 `id` 作为次序键。回归测试见 `tests/test_storage.py::test_iter_metered_is_not_truncated_by_default`（50,100 条）。
 
 **现状**
 
@@ -245,6 +253,8 @@ SQLite 的 TEXT 比较是字典序，`+08:00` 与 `+00:00` 不会按绝对时间
 
 ### P0-6 `/api/messages` 默认跨账号返回
 
+> 状态：已修复（2026-12-06）。`list_messages()` 统一用 `account_of(account_id)`，不传账号时只返回默认账号。回归测试见 `tests/test_api.py::test_messages_endpoint_defaults_to_default_account`。
+
 **现状**
 
 `wequota/app.py:621` 的 `list_messages()` 直接把 `account_id` 传给 `db.query_messages()`；当参数为空时，`query_messages()` 不加账号条件，返回所有账号的消息。
@@ -270,6 +280,8 @@ SQLite 的 TEXT 比较是字典序，`+08:00` 与 `+00:00` 不会按绝对时间
 ---
 
 ### P0-7 删除额度规则未携带当前账号
+
+> 状态：已修复（2026-12-06）。前端 `deleteRule` 经 `withAccount()` 附加 `account_id`；后端保持 `account_of()` 兜底。回归测试见 `tests/test_quota_api.py::test_delete_rule_is_account_scoped`。
 
 **现状**
 
@@ -303,6 +315,8 @@ deleteRule: (peerId) => sendJSON(`/api/quota/rules/${encodeURIComponent(peerId)}
 ---
 
 ### P0-8 规则停用期间的消息会被永久标记为「已应用」
+
+> 状态：已修复（2026-12-06）。`pending_quota_messages()` 的 SQL 只匹配启用规则（或开了默认额度且无规则的联系人），`run_pending()` 不再对停用规则的消息执行 `mark_quota_applied`；规则重新启用后 `set_rule()` 触发的补计会把它计入。回归测试见 `tests/test_quota.py::test_disabled_rule_messages_are_not_consumed`。
 
 **现状**
 
@@ -1405,6 +1419,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### 里程碑 1：先修数据正确性（1–2 天）
 
+> 状态：P0-1 至 P0-8 已全部实现并通过全量测试（2026-12-06）。
+
 1. P0-1 待计消息按账号过滤。
 2. P0-2 解决 `run_pending` 饥饿（按规则/账号缩小扫描 + 游标）。
 3. P0-3 统一时间基准与窗口比较。
@@ -1503,6 +1519,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 ## 9. 附：本轮审阅的复现要点
 
 以下命令只用于说明问题，不代表已修复。所有数据均使用临时库或聚合数字，不包含真实联系人/聊天内容。
+
+> P0-1 至 P0-8 已修复；下方第 1–5、9–10、14 条现由回归测试覆盖，保留原始复现描述仅作历史参照。
 
 1. **待计消息跨账号**：两个账号各写 100 token 的消息，`QuotaEngine(db, "accA").run_pending()` 后 `usage("peerX") == 200`，`accB` 为 0。
 2. **待计消息饥饿**：写入 600 条无规则消息，连续 `run_pending()` 三轮，`pending` 始终为 600。

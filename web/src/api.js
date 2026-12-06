@@ -85,11 +85,11 @@ export const api = {
 
   usage: () => getJSON('/api/quota/usage'),
   rules: () => getJSON('/api/quota/rules'),
-  setRule: (rule) => postJSON('/api/quota/rules', {
+  setRule: (rule) => sendJSON('/api/quota/rules', 'PUT', {
     ...rule,
     account_id: rule.account_id || currentAccount || undefined
   }),
-  deleteRule: (peerId) => sendJSON(`/api/quota/rules/${encodeURIComponent(peerId)}`, 'DELETE'),
+  deleteRule: (peerId) => sendJSON(withAccount(`/api/quota/rules/${encodeURIComponent(peerId)}`), 'DELETE'),
   peers: () => getJSON('/api/peers'),
 
   // M11 大屏设置

@@ -321,4 +321,52 @@ def test_run_pending_leaves_other_account_pending(db):
     ])
     QuotaEngine(db, "accA", default_limit_tokens=10_000).run_pending(now=NOW)
     # accB 的消息没有被标记为已应用
-    assert [r["msg_id"] for r in db.pending_quota_messages("accB")] == ["b1"]
+    assert [r["msg_id"] for r in
+            db.pending_quota_messages("accB", include_unruled=True)] == ["b1"]
+
+
+# ---------- 扫描饥饿与停用规则（P0-2、P0-8） ----------
+
+def _unapplied(db, account_id: str = "wxid_demo") -> list[str]:
+    """尚未标记 quota_applied 的已计量消息（用于断言「没被吞掉」）。"""
+    return [r["msg_id"] for r in db.query_messages(account_id=account_id)
+            if r["token_count"] is not None and not r["quota_applied"]]
+
+
+def test_unruled_messages_do_not_starve_ruled_peer(db):
+    """前 600 条无规则消息不能阻塞第 601 条有规则消息（P0-2）。"""
+    QuotaEngine(db).set_rule(rule(peer_id="later", limit_tokens=10_000), now=NOW)
+    db.upsert_messages([
+        _metered_msg(f"noise-{i}", 10, peer_id="noise") for i in range(600)
+    ] + [_metered_msg("target", 250, peer_id="later")])
+
+    engine = QuotaEngine(db)
+    for _ in range(3):
+        engine.run_pending(limit=500, now=NOW)
+
+    assert engine.usage("later", now=NOW).used == 250
+    # 600 条无规则消息一条都没被吞掉，仍等规则建立
+    assert len(_unapplied(db)) == 600
+
+
+def test_disabled_rule_messages_are_not_consumed(db):
+    """停用规则期间不累计也不标记；重新启用后补计（P0-8）。"""
+    db.upsert_messages([_metered_msg("m1", 300, peer_id="paused")])
+    engine = QuotaEngine(db)
+    engine.set_rule(rule(peer_id="paused", limit_tokens=10_000, enabled=False), now=NOW)
+
+    assert engine.run_pending(now=NOW) == []
+    assert _unapplied(db) == ["m1"]
+
+    engine.set_rule(rule(peer_id="paused", limit_tokens=10_000, enabled=True), now=NOW)
+    assert engine.usage("paused", now=NOW).used == 300
+    assert _unapplied(db) == []
+
+
+def test_default_limit_scans_unruled_messages(db):
+    """开了默认额度后，无规则消息也要被扫到并计入。"""
+    db.upsert_messages([_metered_msg("m1", 400, peer_id="noise")])
+    engine = QuotaEngine(db, default_limit_tokens=10_000)
+    engine.run_pending(now=NOW)
+    assert engine.usage("noise", now=NOW).used == 400
+    assert _unapplied(db) == []

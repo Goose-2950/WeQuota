@@ -218,13 +218,18 @@ class QuotaEngine:
                            row.get("token_count") or 0, event_time, now)
 
     def run_pending(self, limit: int = 500, now: datetime | None = None) -> list[AlertEvent]:
-        """把当前账号尚未计入窗口的已计量消息批量处理（幂等）。"""
+        """把当前账号中已具备额度条件的已计量消息批量处理（幂等）。
+
+        只扫描「已有启用规则」或「无规则但开了默认额度」的联系人，
+        无规则/停用规则的消息留在队列里，不会把扫描窗口占满。
+        """
         now = now or datetime.now().astimezone()
         events: list[AlertEvent] = []
-        for row in self.db.pending_quota_messages(self.account_id, limit=limit):
-            # 没规则且没设默认额度的联系人先跳过（不标记已应用），等规则建立后再补计
-            if self.get_rule(row["peer_id"]) is None and self.default_limit_tokens <= 0:
-                continue
+        # SQL 侧已按「启用规则 / 无规则且开了默认额度」过滤，这里不再重复查规则。
+        for row in self.db.pending_quota_messages(
+            self.account_id, limit=limit,
+            include_unruled=self.default_limit_tokens > 0,
+        ):
             events.extend(self.apply_metered(row, now=now))
             self.db.mark_quota_applied(row["id"])
         return events

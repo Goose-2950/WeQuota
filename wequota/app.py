@@ -628,7 +628,7 @@ def create_app(
         limit: int = Query(default=200, ge=1, le=5000),
     ) -> dict[str, Any]:
         rows = db.query_messages(
-            account_id=account_id, peer_id=peer_id, start=start, end=end,
+            account_id=account_of(account_id), peer_id=peer_id, start=start, end=end,
             msg_type=msg_type, limit=limit,
         )
         items = [

@@ -57,3 +57,27 @@ def test_usage_without_rule_and_without_default_limit_has_no_limit(db):
     app = create_app(db=db, quota_config=QuotaConfig(default_limit_tokens=0))
     body = TestClient(app).get("/api/quota/usage", params={"peer_id": "wxid_nobody"}).json()
     assert body["items"][0]["limit"] is None
+
+
+def test_frontend_method_saves_rule(client):
+    """P0-4：前端按 PUT 保存；这里用同一方法断言接口契约。"""
+    r = client.put("/api/quota/rules", json={"peer_id": "wxid_alice",
+                                             "window_type": "daily",
+                                             "limit_tokens": 1000})
+    assert r.status_code == 200
+    assert client.post("/api/quota/rules", json={"peer_id": "x",
+                                                "limit_tokens": 1}).status_code == 405
+
+
+def test_delete_rule_is_account_scoped(client):
+    """P0-7：切账号后删除只能删当前账号的规则。"""
+    client.put("/api/quota/rules", json={"account_id": "accA", "peer_id": "p1",
+                                         "limit_tokens": 1000})
+    client.put("/api/quota/rules", json={"account_id": "accB", "peer_id": "p1",
+                                         "limit_tokens": 2000})
+
+    assert client.delete("/api/quota/rules/p1", params={"account_id": "accB"}).status_code == 200
+    a = client.get("/api/quota/rules", params={"account_id": "accA"}).json()["items"]
+    b = client.get("/api/quota/rules", params={"account_id": "accB"}).json()["items"]
+    assert [r["peer_id"] for r in a] == ["p1"]
+    assert b == []

@@ -79,13 +79,121 @@ def test_pending_quota_messages_is_account_scoped(db):
     for row in db.query_messages():
         db.update_token(row["id"], 100)
 
+    # 没有规则时默认额度关闭 → 两条都不在「可计入」集合里，但仍在待处理队列
+    assert db.pending_quota_messages("wxid_demo") == []
+    assert [r["msg_id"] for r in
+            db.pending_quota_messages("wxid_demo", include_unruled=True)] == ["a1"]
+    assert [r["msg_id"] for r in
+            db.pending_quota_messages("wxid_other", include_unruled=True)] == ["b1"]
+
+    # 建立规则后，各账号只看到自己的消息
+    db.upsert_rule({"account_id": "wxid_demo", "peer_id": "peer_a",
+                    "window_type": "daily", "limit_tokens": 1000})
+    db.upsert_rule({"account_id": "wxid_other", "peer_id": "peer_a",
+                    "window_type": "daily", "limit_tokens": 1000})
     pending = db.pending_quota_messages("wxid_demo")
     assert [r["msg_id"] for r in pending] == ["a1"]
     assert [r["msg_id"] for r in db.pending_quota_messages("wxid_other")] == ["b1"]
     # 只标记 A 的消息后，B 仍留在待处理队列
     db.mark_quota_applied(pending[0]["id"])
     assert db.pending_quota_messages("wxid_demo") == []
-    assert [r["msg_id"] for r in db.pending_quota_messages("wxid_other")] == ["b1"]
+
+
+def test_pending_quota_messages_skips_disabled_rules(db):
+    """P0-8：停用规则的账号消息不进入「可计入」集合，也不会被顺手扫走。"""
+    db.init()
+    db.upsert_messages([env("a1")])
+    db.update_token(1, 100)
+    db.upsert_rule({"account_id": "wxid_demo", "peer_id": "peer_a",
+                    "window_type": "daily", "limit_tokens": 1000, "enabled": False})
+    assert db.pending_quota_messages("wxid_demo") == []
+    # include_unruled 只解决「完全没有规则」的情况，停用规则仍应排除
+    assert db.pending_quota_messages("wxid_demo", include_unruled=True) == []
+    # 消息本身没有丢，只是不进额度窗口
+    assert db.query_messages(account_id="wxid_demo")[0]["quota_applied"] == 0
+
+
+# ---------- 时间基准（P0-3） ----------
+
+def test_messages_are_stored_as_utc_text(db):
+    """入库统一转 UTC 文本，避免不同 offset 的字符串比较错位。"""
+    db.init()
+    tz8 = timezone(timedelta(hours=8))
+    local_ts = datetime(2026, 10, 1, 0, 30, tzinfo=tz8)
+    db.upsert_messages([env("m1", timestamp=local_ts)])
+    conn = db._connect()
+    try:
+        raw = conn.execute(
+            "SELECT timestamp FROM messages WHERE msg_id = 'm1'"
+        ).fetchone()["timestamp"]
+    finally:
+        conn.close()
+    assert raw == "2026-09-30T16:30:00+00:00"
+
+
+def test_local_day_window_matches_utc_storage(db):
+    """本地日窗口 [00:00, 24:00) 要能查回 UTC 存储的凌晨消息。"""
+    db.init()
+    tz8 = timezone(timedelta(hours=8))
+    db.upsert_messages([
+        env("early", timestamp=datetime(2026, 10, 1, 0, 30, tzinfo=tz8)),
+        env("late", timestamp=datetime(2026, 10, 1, 23, 30, tzinfo=tz8)),
+        env("next", timestamp=datetime(2026, 10, 2, 0, 30, tzinfo=tz8)),
+    ])
+    start = datetime(2026, 10, 1, 0, 0, tzinfo=tz8)
+    end = datetime(2026, 10, 2, 0, 0, tzinfo=tz8)
+    rows = db.query_messages(start=start, end=end)
+    assert [r["msg_id"] for r in rows] == ["early", "late"]
+
+
+def test_iter_metered_window_uses_absolute_time(db):
+    db.init()
+    tz8 = timezone(timedelta(hours=8))
+    db.upsert_messages([
+        env("early", timestamp=datetime(2026, 10, 1, 0, 30, tzinfo=tz8)),
+        env("late", timestamp=datetime(2026, 10, 1, 23, 30, tzinfo=tz8)),
+        env("next", timestamp=datetime(2026, 10, 2, 0, 30, tzinfo=tz8)),
+    ])
+    for row in db.query_messages():
+        db.update_token(row["id"], 10)
+    rows = db.iter_metered(
+        "wxid_demo",
+        start=datetime(2026, 10, 1, 0, 0, tzinfo=tz8),
+        end=datetime(2026, 10, 2, 0, 0, tzinfo=tz8),
+    )
+    assert [r["id"] for r in rows] == [
+        r["id"] for r in db.query_messages(
+            start=datetime(2026, 10, 1, 0, 0, tzinfo=tz8),
+            end=datetime(2026, 10, 2, 0, 0, tzinfo=tz8),
+        )
+    ]
+    assert len(rows) == 2
+
+
+def test_migrate_normalizes_legacy_local_offsets(tmp_path):
+    """旧库里的本地 offset 时间戳在 init() 时被规范化为 UTC。"""
+    path = tmp_path / "legacy.db"
+    db = Database(path)
+    db.init()
+    tz8 = timezone(timedelta(hours=8))
+    db.upsert_messages([env("m1", timestamp=datetime(2026, 10, 1, 0, 30, tzinfo=tz8))])
+    # 模拟旧版本写入的本地 offset 文本
+    conn = db._connect()
+    conn.execute("UPDATE messages SET timestamp = '2026-10-01T00:30:00+08:00' "
+                 "WHERE msg_id = 'm1'")
+    conn.execute("DELETE FROM meta WHERE key = 'messages_utc_normalized'")
+    conn.commit()
+    conn.close()
+
+    Database(path).init()
+    conn = db._connect()
+    try:
+        raw = conn.execute(
+            "SELECT timestamp FROM messages WHERE msg_id = 'm1'"
+        ).fetchone()["timestamp"]
+    finally:
+        conn.close()
+    assert raw == "2026-09-30T16:30:00+00:00"
 
 
 def test_token_count_persisted(db):
@@ -96,3 +204,21 @@ def test_token_count_persisted(db):
     db.upsert_messages([e])
     row = db.query_messages(peer_id="peer_a")[0]
     assert row["token_count"] == 123
+
+
+def test_iter_metered_is_not_truncated_by_default(db):
+    """P0-5：超过 5 万条时不能静默只返回最早一批。"""
+    db.init()
+    base = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    msgs = []
+    for i in range(50_100):
+        e = env(f"m{i}", timestamp=base + timedelta(seconds=i))
+        e.token_count = 1
+        msgs.append(e)
+    db.upsert_messages(msgs)
+
+    rows = db.iter_metered("wxid_demo")
+    assert len(rows) == 50_100
+    assert db.total_tokens("wxid_demo") == 50_100
+    # 显式 limit 仍然生效
+    assert len(db.iter_metered("wxid_demo", limit=10)) == 10

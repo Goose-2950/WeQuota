@@ -53,7 +53,7 @@
 | P1 | `reset_metering()` 不清理 `quota_usage`（已修复） | 重新计量后额度用量翻倍 |
 | P1 | `/api/ingest/mock`、`/api/meter/run` 写死默认账号（已修复） | 多账号下演示/手动计量写错账号 |
 | P2 | 每次 SQLite 操作新建连接，无统一 PRAGMA（已修复） | 连接开销大，锁等待行为不一致 |
-| P2 | `app.py`、`App.vue` 体量过大，缺少模块边界 | 维护和测试成本持续上升 |
+| P2 | `app.py`、`App.vue` 体量过大，缺少模块边界（`app.py` 已拆分） | 维护和测试成本持续上升 |
 | P2 | `/api/peers` 一次返回约 2MB，无分页/ETag（已修复） | 首屏慢、内存峰值高、弱网体验差 |
 | P3 | 测试慢、CI 只有 pytest + build | 回归发现问题晚，质量门槛不足 |
 | P3 | 架构/API/数据模型/变更日志文档缺失 | 新成员与后续迭代缺少稳定参考 |
@@ -151,7 +151,7 @@ if self.get_rule(row["peer_id"]) is None and self.default_limit_tokens <= 0:
 **现状**
 
 - 消息时间戳入库时统一用 `_iso()` 序列化（`wequota/storage.py:140`）。采集器写入的是 UTC：`datetime.fromtimestamp(..., tz=timezone.utc)`。
-- 统计接口 `_window()`（`wequota/app.py:515`）生成的是**本地时区**的窗口起点，例如 `2026-10-01T00:00:00+08:00`。
+- 统计接口 `_window()`（`wequota/routers/stats.py:14`）生成的是**本地时区**的窗口起点，例如 `2026-10-01T00:00:00+08:00`。
 - `iter_metered()`、`total_tokens()` 直接把两个 ISO 字符串交给 SQLite 比较：
 
 ```sql
@@ -195,7 +195,7 @@ SQLite 的 TEXT 比较是字典序，`+08:00` 与 `+00:00` 不会按绝对时间
 
 **现状**
 
-- 后端只注册了 `PUT /api/quota/rules`：`wequota/app.py:490`。
+- 后端只注册了 `PUT /api/quota/rules`：`wequota/routers/quota.py:22`。
 - 前端 `web/src/api.js:88` 的 `setRule` 使用 `postJSON('/api/quota/rules', ...)`，即 `POST`。
 - `web/src/components/QuotaDialog.vue:172` 保存时调用 `api.setRule(...)`。
 
@@ -257,7 +257,7 @@ SQLite 的 TEXT 比较是字典序，`+08:00` 与 `+00:00` 不会按绝对时间
 
 **现状**
 
-`wequota/app.py:621` 的 `list_messages()` 直接把 `account_id` 传给 `db.query_messages()`；当参数为空时，`query_messages()` 不加账号条件，返回所有账号的消息。
+`wequota/routers/stats.py:130` 的 `list_messages()` 直接把 `account_id` 传给 `db.query_messages()`；当参数为空时，`query_messages()` 不加账号条件，返回所有账号的消息。
 
 **风险**
 
@@ -292,7 +292,7 @@ deleteRule: (peerId) => sendJSON(`/api/quota/rules/${encodeURIComponent(peerId)}
 ```
 
 - `sendJSON()`（`web/src/api.js:59`）不会像 `getJSON()` 那样调用 `withAccount()`，所以 DELETE 请求没有 `account_id`。
-- 后端 `DELETE /api/quota/rules/{peer_id}`（`wequota/app.py:497`）用 `account_of(account_id)` 兜底，`account_id` 为空时落到默认账号。
+- 后端 `DELETE /api/quota/rules/{peer_id}`（`wequota/routers/quota.py:29`）用 `account_of(account_id)` 兜底，`account_id` 为空时落到默认账号。
 
 **风险**
 
@@ -360,8 +360,8 @@ self.db.mark_quota_applied(row["id"])
 
 **现状**
 
-- `wequota/app.py:123` 的鉴权中间件同时接受 `Authorization: Bearer` 和 `?token=`。
-- WebSocket 同样从查询参数取 token：`wequota/app.py:463`。
+- `wequota/app.py:182` 的鉴权中间件同时接受 `Authorization: Bearer` 和 `?token=`。
+- WebSocket 同样从查询参数取 token：`wequota/routers/alerts.py:72`。
 - 默认 `app.auth_token = ""`，即默认不鉴权，仅靠绑定 `127.0.0.1` 缓解。
 - 前端把 token 存在 `localStorage`（`web/src/api.js:6`）。
 
@@ -426,7 +426,7 @@ if spec.type == "toggle":
 
 **现状**
 
-`wequota/app.py:276` 的 `_accounts_payload()` 在每次 `GET /api/accounts` 时对缺少资料的账号调用 `detect_profile()`，并 `db.upsert_account()` 写库。
+`wequota/routers/accounts.py:25` 的 `_accounts_payload()` 在每次 `GET /api/accounts` 时对缺少资料的账号调用 `detect_profile()`，并 `db.upsert_account()` 写库。
 
 **风险**
 
@@ -484,7 +484,7 @@ if spec.type == "toggle":
 
 **现状**
 
-`wequota/app.py:338` 合并后直接修改运行中的 `sync_worker.account_id`、`sync_worker.quota`、`sync_worker.collector.account_id`，没有先停止线程或加锁。
+`wequota/routers/accounts.py:68` 合并后直接修改运行中的 `sync_worker.account_id`、`sync_worker.quota`、`sync_worker.collector.account_id`，没有先停止线程或加锁。
 
 **风险**
 
@@ -540,7 +540,7 @@ if spec.type == "toggle":
 
 **现状**
 
-`wequota/app.py:532`：
+`wequota/routers/stats.py:28`：
 
 ```python
 data["alerts"] = len(db.recent_alerts(account_id=account, limit=1000))
@@ -572,7 +572,7 @@ data["alerts"] = len(db.recent_alerts(account_id=account, limit=1000))
 
 **现状**
 
-`wequota/app.py:613`：
+`wequota/routers/stats.py:122`：
 
 ```python
 return {"tokens": db.total_tokens(account_id or "wxid_demo", peer_id=peer_id)}
@@ -641,9 +641,9 @@ if old and int(old["limit_tokens"]) != rule.limit_tokens:
 
 **现状**
 
-- 后端 `/api/alerts`（`wequota/app.py:418`）支持 `account_id`，但不传时返回**所有账号**告警。
+- 后端 `/api/alerts`（`wequota/routers/alerts.py:28`）支持 `account_id`，但不传时返回**所有账号**告警。
 - 前端 `AlertPanel.vue:57` 调用 `api.alerts(30)`，没有传当前账号；`connectAlerts()` 也不带账号。
-- `/ws/alerts`（`wequota/app.py:463`）连接后直接回放 `hub.recent()`，`AlertHub` 的历史队列是全局的，不按账号分区。
+- `/ws/alerts`（`wequota/routers/alerts.py:72`）连接后直接回放 `hub.recent()`，`AlertHub` 的历史队列是全局的，不按账号分区。
 
 **风险**
 
@@ -808,13 +808,13 @@ UPDATE messages SET token_count=NULL, meter_detail=NULL, quota_applied=0
 
 **现状**
 
-- `/api/ingest/mock`（`wequota/app.py:215`）的参数默认值是模块级 `DEFAULT_ACCOUNT_ID = "wxid_demo"`，不是 `app.state.default_account_id`：
+- `/api/ingest/mock`（`wequota/routers/ingest.py:20`）的参数默认值是模块级 `DEFAULT_ACCOUNT_ID = "wxid_demo"`，不是 `app.state.default_account_id`：
 
 ```python
 def ingest_mock(account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, Any]:
 ```
 
-- `/api/meter/run`（`wequota/app.py:232`）固定用启动时创建的默认账号引擎评估：
+- `/api/meter/run`（`wequota/routers/ingest.py:39`）固定用启动时创建的默认账号引擎评估：
 
 ```python
 return {"metered": metered, **_run_quota(quota.run_pending())}
@@ -935,7 +935,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 **现状**
 
-`create_app()` 只创建一个 `SyncWorker`，账号由 `app.state.default_account_id` 与 `_engines` 字典补足（`wequota/app.py:198`）。切换账号只改前端参数，后台采集仍只跑一个账号。
+`create_app()` 只创建一个 `SyncWorker`，账号由 `app.state.default_account_id` 与 `_engines` 字典补足（`wequota/app.py:288`）。切换账号只改前端参数，后台采集仍只跑一个账号。
 
 **风险**
 
@@ -958,6 +958,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 ---
 
 ### P2-5 `app.py` 单文件路由膨胀
+
+> 状态：已修复（2026-12-08）。`app.py` 从 832 行降到约 325 行，只保留应用装配、鉴权/安全头中间件、生命周期与静态托管；路由拆到 `wequota/routers/`（accounts / sync / alerts / quota / stats / ingest / settings），共享依赖集中在 `routers/deps.py::AppContext`。40 条路由与拆分前逐条比对一致，响应结构未变。回归测试见 `tests/test_routers.py`。
 
 **现状**
 
@@ -1020,7 +1022,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 **现状**
 
-`/api/peers`（`wequota/app.py:653`）一次返回当前账号全部联系人摘要。本机约 2.8 万联系人时响应约 1.9MB、约 0.5 秒。前端虽有虚拟滚动，但仍一次性拉全量。
+`/api/peers`（`wequota/routers/stats.py:172`）一次返回当前账号全部联系人摘要。本机约 2.8 万联系人时响应约 1.9MB、约 0.5 秒。前端虽有虚拟滚动，但仍一次性拉全量。
 
 **风险**
 
@@ -1074,7 +1076,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 **现状**
 
-`stats_ranking`（`wequota/app.py:535`）先取排行榜，再对每个 peer 调用 `engine.usage()`；`usage()` 每次都 `get_rule()` + `get_usage()`，各新建一次连接。
+`stats_ranking`（`wequota/routers/stats.py:39`）先取排行榜，再对每个 peer 调用 `engine.usage()`；`usage()` 每次都 `get_rule()` + `get_usage()`，各新建一次连接。
 
 **风险**
 
@@ -1100,7 +1102,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 **现状**
 
-`wequota/app.py:761` 在模块导入时执行 `app = create_app(config_path="config.json")`。`create_app()` 会 `Database(DEFAULT_DB_PATH).init()`，在**当前工作目录**创建 `data/wequota.db`。
+`wequota/app.py:365` 在模块导入时执行 `app = create_app(config_path="config.json")`。`create_app()` 会 `Database(DEFAULT_DB_PATH).init()`，在**当前工作目录**创建 `data/wequota.db`。
 
 **风险**
 
@@ -1156,7 +1158,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 **现状**
 
 - `SyncWorker.poll_once()` 持有 `self._lock` 调用 `pipeline.run_until_drained()`。
-- `/api/meter/run`（`wequota/app.py:232`）直接调用同一个 `pipeline.run_until_drained()`，不经过 `SyncWorker` 锁。
+- `/api/meter/run`（`wequota/routers/ingest.py:39`）直接调用同一个 `pipeline.run_until_drained()`，不经过 `SyncWorker` 锁。
 - `WhisperTranscriber._model` 懒加载无锁（`wequota/transcribe.py:275`），转写器跨线程共享。
 
 **风险**
@@ -1507,7 +1509,7 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### 里程碑 3：架构与性能（1–2 周，按需）
 
-> 状态：P2-1/2/3/6/7/8/9/10/11/12 已实现（2026-12-08）；P2-4 只做了 `_engines` 加锁，多账号采集仍待产品决策；P2-5 路由拆分与 P2-13 回填性能优化未做。
+> 状态：P2-1/2/3/5/6/7/8/9/10/11/12 已实现（2026-12-08）；P2-4 只做了 `_engines` 加锁，多账号采集仍待产品决策；P2-13 回填性能优化未做。
 
 1. P2-1 连接策略与批量事务。
 2. P2-2 迁移版本框架。
@@ -1594,6 +1596,7 @@ P2 架构与性能补充（2026-12-08）：
 - [ ] `import wequota.app` 不创建 `data/`。
 - [ ] 应用退出后同步线程已停止。
 - [ ] 三线程并发跑计量流水线，每条消息只计量一次。
+- [ ] `wequota/routers/` 拆分后 40 条路由与拆分前一致。
 
 ---
 

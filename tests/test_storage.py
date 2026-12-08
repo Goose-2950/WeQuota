@@ -177,11 +177,12 @@ def test_migrate_normalizes_legacy_local_offsets(tmp_path):
     db.init()
     tz8 = timezone(timedelta(hours=8))
     db.upsert_messages([env("m1", timestamp=datetime(2026, 10, 1, 0, 30, tzinfo=tz8))])
-    # 模拟旧版本写入的本地 offset 文本
+    # 模拟旧版本写入的本地 offset 文本，并把库版本退回到 v2 之前
     conn = db._connect()
     conn.execute("UPDATE messages SET timestamp = '2026-10-01T00:30:00+08:00' "
                  "WHERE msg_id = 'm1'")
     conn.execute("DELETE FROM meta WHERE key = 'messages_utc_normalized'")
+    conn.execute("PRAGMA user_version=1")
     conn.commit()
     conn.close()
 
@@ -194,6 +195,60 @@ def test_migrate_normalizes_legacy_local_offsets(tmp_path):
     finally:
         conn.close()
     assert raw == "2026-09-30T16:30:00+00:00"
+
+
+# ---------- 迁移版本（P2-2） ----------
+
+def test_init_records_schema_version(db):
+    from wequota.storage import MIGRATIONS, schema_version
+
+    db.init()
+    assert schema_version(db) == len(MIGRATIONS)
+
+
+def test_migrations_are_idempotent_and_not_rerun(db, monkeypatch):
+    """重复 init() 不应重复执行已应用的迁移。"""
+    from wequota.storage import MIGRATIONS, schema_version
+
+    db.init()
+    calls = []
+    original = MIGRATIONS[0]
+
+    def spy(conn):
+        calls.append(1)
+        return original(conn)
+
+    monkeypatch.setattr("wequota.storage.MIGRATIONS", (spy,) + MIGRATIONS[1:])
+    db.init()
+    assert calls == []                       # 版本已是最新，全部跳过
+    assert schema_version(db) == len(MIGRATIONS)
+
+
+def test_old_database_upgrades_to_latest(tmp_path):
+    """模拟一个没有 user_version 的旧库，init() 后应补全列并升级版本。"""
+    from wequota.storage import MIGRATIONS, schema_version
+
+    path = tmp_path / "old.db"
+    db = Database(path)
+    db.init()
+    conn = db._connect()
+    # 回退到最早状态：版本 0，并删掉后来新增的列
+    conn.execute("PRAGMA user_version=0")
+    conn.execute("ALTER TABLE messages DROP COLUMN money_alerted")
+    conn.execute("ALTER TABLE peer_cursor DROP COLUMN last_local_id")
+    conn.commit()
+    conn.close()
+
+    Database(path).init()
+    assert schema_version(db) == len(MIGRATIONS)
+    conn = db._connect()
+    try:
+        msg_cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
+        peer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(peer_cursor)")}
+    finally:
+        conn.close()
+    assert "money_alerted" in msg_cols
+    assert "last_local_id" in peer_cols
 
 
 def test_token_count_persisted(db):
@@ -222,3 +277,57 @@ def test_iter_metered_is_not_truncated_by_default(db):
     assert db.total_tokens("wxid_demo") == 50_100
     # 显式 limit 仍然生效
     assert len(db.iter_metered("wxid_demo", limit=10)) == 10
+
+
+# ---------- 连接与批量事务（P2-1） ----------
+
+def test_every_connection_sets_busy_timeout_and_foreign_keys(db):
+    db.init()
+    conn = db._connect()
+    try:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 1000
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        conn.close()
+
+
+def test_apply_usage_batch_is_atomic(db, tmp_path):
+    """批量写入要么全部生效，要么全部回滚。"""
+    db.init()
+    db.upsert_messages([env("m1"), env("m2", timestamp=TS0 + timedelta(seconds=1))])
+    ids = [r["id"] for r in db.query_messages()]
+
+    db.apply_usage_batch(
+        [("wxid_demo", "peer_a", TS0, 10, False),
+         ("wxid_demo", "peer_a", TS0, 20, False)],
+        ids,
+    )
+    usage = db.get_usage("wxid_demo", "peer_a", TS0)
+    assert usage["used_tokens"] == 30
+    assert all(r["quota_applied"] for r in db.query_messages())
+
+    # 故意让批量写入中途失败，整批不应有任何改动
+    db2 = Database(tmp_path / "atomic.db")
+    db2.init()
+    db2.upsert_messages([env("x1")])
+    with pytest.raises(Exception):
+        db2.apply_usage_batch([("wxid_demo", "peer_a", TS0, 10, False), None], [1])
+    row = db2.query_messages()[0]
+    assert row["quota_applied"] == 0
+    assert db2.get_usage("wxid_demo", "peer_a", TS0) is None
+
+
+def test_get_usage_many_matches_individual(db):
+    db.init()
+    now = TS0
+    db.apply_usage_batch(
+        [("wxid_demo", "p1", now, 10, False), ("wxid_demo", "p2", now, 20, False)],
+        [],
+    )
+    batch = db.get_usage_many([
+        ("wxid_demo", "p1", now), ("wxid_demo", "p2", now),
+        ("wxid_demo", "missing", now)])
+    assert batch[("wxid_demo", "p1", now)]["used_tokens"] == 10
+    assert batch[("wxid_demo", "p2", now)]["used_tokens"] == 20
+    assert ("wxid_demo", "missing", now) not in batch

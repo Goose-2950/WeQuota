@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 from .contracts import METERED_TYPES, MONEY_TYPES, MessageEnvelope
+
+# 并发写时最多等 5 秒拿锁，避免直接抛 database is locked
+BUSY_TIMEOUT_MS = 5_000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -166,14 +170,47 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
+        """统一连接工厂（P2-1）：每个连接都设置超时、busy_timeout 与外键开关。
+
+        原来的实现只设 `row_factory`，并发写时锁等待行为取决于调用方，容易出现
+        `database is locked`；这里把连接参数收敛到一处。
+        """
+        conn = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_MS / 1000)
         conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    @contextmanager
+    def _write(self) -> Iterable[sqlite3.Connection]:
+        """写事务上下文：成功提交、异常回滚、始终关闭连接。
+
+        批量写（如 run_pending 的「累加用量 + 标记已应用」）放进同一个事务，
+        既保证原子性，也减少 WAL 提交次数（P2-1）。
+        """
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _read(self) -> Iterable[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def init(self) -> None:
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
             self._migrate(conn)
             conn.commit()
@@ -182,7 +219,21 @@ class Database:
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
-        """为已存在的旧库补列（CREATE TABLE IF NOT EXISTS 不会改已有表）。"""
+        """按版本执行迁移（P2-2）：`PRAGMA user_version` 记录当前库版本。
+
+        每个迁移都是幂等的，按顺序执行到最新版本；失败时异常上抛，由 `init()`
+        的整体事务回滚。重复启动只跑未应用的版本，不做全表探测。
+        """
+        current = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        for version, step in enumerate(MIGRATIONS, start=1):
+            if version <= current:
+                continue
+            step(conn)
+            conn.execute(f"PRAGMA user_version={version}")
+
+    @staticmethod
+    def _migrate_v1(conn: sqlite3.Connection) -> None:
+        """v1：补上历史上分散加过的列（alert_logs.channels、messages.extra 等）。"""
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(alert_logs)").fetchall()}
         if "channels" not in cols:
             conn.execute("ALTER TABLE alert_logs ADD COLUMN channels TEXT")
@@ -198,28 +249,38 @@ class Database:
         peer_cols = {r["name"] for r in conn.execute("PRAGMA table_info(peer_cursor)").fetchall()}
         if "last_local_id" not in peer_cols:
             conn.execute("ALTER TABLE peer_cursor ADD COLUMN last_local_id INTEGER DEFAULT 0")
-        # P0-3：历史 timestamp 可能是本地 offset（导入）或 UTC（采集器）。
-        # SQLite 的 TEXT 比较不会对齐不同 offset，统一规范化为 UTC 文本。
-        # 用 meta 标记只跑一次，避免每次启动都全表扫描。
+
+    @staticmethod
+    def _migrate_v2(conn: sqlite3.Connection) -> None:
+        """v2：历史 timestamp 统一规范化为 UTC 文本（P0-3）。"""
+        # 旧版本用过 meta 标记；已规范化过的库直接跳过全表扫描。
         if conn.execute(
             "SELECT 1 FROM meta WHERE key = 'messages_utc_normalized'"
-        ).fetchone() is None:
-            legacy = conn.execute(
-                "SELECT id, timestamp FROM messages "
-                "WHERE timestamp IS NOT NULL AND timestamp NOT LIKE '%+00:00'"
-            ).fetchall()
-            for row in legacy:
-                try:
-                    conn.execute(
-                        "UPDATE messages SET timestamp = ? WHERE id = ?",
-                        (_utc_iso(_parse_iso(row["timestamp"])), row["id"]),
-                    )
-                except ValueError:
-                    continue
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('messages_utc_normalized', ?)",
-                (_iso(datetime.now(timezone.utc)),),
-            )
+        ).fetchone() is not None:
+            return
+        legacy = conn.execute(
+            "SELECT id, timestamp FROM messages "
+            "WHERE timestamp IS NOT NULL AND timestamp NOT LIKE '%+00:00'"
+        ).fetchall()
+        for row in legacy:
+            try:
+                conn.execute(
+                    "UPDATE messages SET timestamp = ? WHERE id = ?",
+                    (_utc_iso(_parse_iso(row["timestamp"])), row["id"]),
+                )
+            except ValueError:
+                continue
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('messages_utc_normalized', ?)",
+            (_iso(datetime.now(timezone.utc)),),
+        )
+
+    @staticmethod
+    def _migrate_v3(conn: sqlite3.Connection) -> None:
+        """v3：补待计扫描索引（P0-2/P2-1）。"""
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_quota "
+            "ON messages (account_id, quota_applied, timestamp)")
 
     def upsert_messages(self, messages: Iterable[MessageEnvelope]) -> int:
         """批量入账，重复 (account_id, msg_id) 跳过。返回实际写入条数。"""
@@ -261,6 +322,8 @@ class Database:
         end: datetime | None = None,
         msg_type: str | None = None,
         limit: int = 1000,
+        after_id: int | None = None,
+        before_id: int | None = None,
     ) -> list[dict[str, Any]]:
         sql = "SELECT * FROM messages WHERE 1=1"
         params: list[Any] = []
@@ -279,7 +342,13 @@ class Database:
         if msg_type:
             sql += " AND msg_type = ?"
             params.append(msg_type)
-        sql += " ORDER BY timestamp ASC LIMIT ?"
+        if after_id is not None:
+            sql += " AND id > ?"
+            params.append(after_id)
+        if before_id is not None:
+            sql += " AND id < ?"
+            params.append(before_id)
+        sql += " ORDER BY timestamp ASC, id ASC LIMIT ?"
         params.append(limit)
 
         conn = self._connect()
@@ -295,6 +364,36 @@ class Database:
             out.append(d)
         return out
 
+    def count_query_messages(
+        self,
+        account_id: str | None = None,
+        peer_id: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        msg_type: str | None = None,
+    ) -> int:
+        """与 `query_messages` 同条件的真实总数（P2-8，供 `total` 使用）。"""
+        sql = "SELECT COUNT(*) FROM messages WHERE 1=1"
+        params: list[Any] = []
+        if account_id:
+            sql += " AND account_id = ?"
+            params.append(account_id)
+        if peer_id:
+            sql += " AND peer_id = ?"
+            params.append(peer_id)
+        if start:
+            sql += " AND timestamp >= ?"
+            params.append(_utc_iso(start))
+        if end:
+            sql += " AND timestamp <= ?"
+            params.append(_utc_iso(end))
+        if msg_type:
+            sql += " AND msg_type = ?"
+            params.append(msg_type)
+        with self._read() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row[0] or 0) if row else 0
+
     def count_messages(self) -> int:
         conn = self._connect()
         try:
@@ -302,11 +401,17 @@ class Database:
         finally:
             conn.close()
 
-    def list_peer_summaries(self, account_id: str | None = None) -> list[dict[str, Any]]:
-        """列出全部联系人与消息数（联系人表 + 消息表合并，不截断 TOP N）。
+    def list_peer_summaries(self, account_id: str | None = None,
+                            limit: int | None = None,
+                            offset: int = 0,
+                            query: str | None = None) -> list[dict[str, Any]]:
+        """列出联系人与消息数（联系人表 + 消息表合并，不截断 TOP N）。
 
         先按 peer_id 聚合联系人/消息里的名字，再单独统计消息数，避免
         contacts × messages 的笛卡尔式临时表把 SQLite 磁盘打满。
+
+        P2-7：新增 `limit/offset/query` 分页与搜索；都不传时保持「返回全量」的
+        旧行为，调用方可逐步切换到分页。
         """
         account = account_id or ""
         sql = (
@@ -323,12 +428,20 @@ class Database:
             "SELECT peers.peer_id, "
             "COALESCE(peers.peer_name, peers.peer_id) AS peer_name, "
             "COALESCE(counts.messages, 0) AS messages "
-            "FROM peers LEFT JOIN counts ON counts.peer_id = peers.peer_id "
-            "ORDER BY messages DESC, peer_name ASC"
+            "FROM peers LEFT JOIN counts ON counts.peer_id = peers.peer_id"
         )
+        params: list[Any] = [account, account, account]
+        if query:
+            sql += " WHERE peers.peer_name LIKE ? OR peers.peer_id LIKE ?"
+            like = f"%{query}%"
+            params.extend([like, like])
+        sql += " ORDER BY messages DESC, peer_name ASC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([limit, max(offset, 0)])
         conn = self._connect()
         try:
-            rows = conn.execute(sql, (account, account, account)).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         finally:
             conn.close()
         return [
@@ -469,8 +582,7 @@ class Database:
                   backfill: bool = False) -> int:
         """累加窗口用量，返回累加后的总量。"""
         key = _iso(window_start)
-        conn = self._connect()
-        try:
+        with self._write() as conn:
             conn.execute(
                 """INSERT INTO quota_usage (account_id, peer_id, window_start, used_tokens, backfill_only)
                    VALUES (?,?,?,?,?)
@@ -479,30 +591,76 @@ class Database:
                      backfill_only = MAX(backfill_only, excluded.backfill_only)""",
                 (account_id, peer_id, key, tokens, 1 if backfill else 0),
             )
-            conn.commit()
             row = conn.execute(
                 "SELECT used_tokens FROM quota_usage WHERE account_id=? AND peer_id=? AND window_start=?",
                 (account_id, peer_id, key),
             ).fetchone()
             return int(row[0]) if row else tokens
-        finally:
-            conn.close()
+
+    def apply_usage_batch(
+        self,
+        entries: Iterable[tuple[str, str, datetime, int, bool]],
+        applied_ids: Iterable[int],
+    ) -> None:
+        """把一批「peer/窗口/增量」写进 `quota_usage`，同一事务里标记已计消息。
+
+        供 `QuotaEngine.run_pending()` 使用（P2-1）：原来每条消息一次累加 + 一次
+        标记 = 两次事务，批量处理时提交次数和 WAL 增长都被放大。
+        """
+        entries = list(entries)
+        applied_ids = list(applied_ids)
+        if not entries and not applied_ids:
+            return
+        with self._write() as conn:
+            conn.executemany(
+                """INSERT INTO quota_usage (account_id, peer_id, window_start, used_tokens, backfill_only)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT (account_id, peer_id, window_start) DO UPDATE SET
+                     used_tokens = used_tokens + excluded.used_tokens,
+                     backfill_only = MAX(backfill_only, excluded.backfill_only)""",
+                [(account_id, peer_id, _iso(window_start), tokens, 1 if backfill else 0)
+                 for account_id, peer_id, window_start, tokens, backfill in entries],
+            )
+            if applied_ids:
+                conn.executemany(
+                    "UPDATE messages SET quota_applied = 1 WHERE id = ?",
+                    [(message_id,) for message_id in applied_ids],
+                )
 
     def get_usage(self, account_id: str, peer_id: str, window_start: datetime) -> dict[str, Any] | None:
-        conn = self._connect()
-        try:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT * FROM quota_usage WHERE account_id=? AND peer_id=? AND window_start=?",
                 (account_id, peer_id, _iso(window_start)),
             ).fetchone()
-        finally:
-            conn.close()
         return dict(row) if row else None
+
+    def get_usage_many(
+        self, keys: Iterable[tuple[str, str, datetime]],
+    ) -> dict[tuple[str, str, datetime], dict[str, Any]]:
+        """批量取窗口用量（P2-9）：一次 `IN` 查询代替逐个 `get_usage`。"""
+        wanted = list(dict.fromkeys(keys))
+        if not wanted:
+            return {}
+        accounts = {k[0] for k in wanted}
+        peers = {k[1] for k in wanted}
+        starts = {_iso(k[2]) for k in wanted}
+        sql = ("SELECT * FROM quota_usage WHERE account_id IN ({}) "
+               "AND peer_id IN ({}) AND window_start IN ({})").format(
+            ",".join("?" * len(accounts)),
+            ",".join("?" * len(peers)),
+            ",".join("?" * len(starts)),
+        )
+        with self._read() as conn:
+            rows = conn.execute(sql, (*accounts, *peers, *starts)).fetchall()
+        out: dict[tuple[str, str, datetime], dict[str, Any]] = {}
+        for row in rows:
+            out[(row["account_id"], row["peer_id"], _parse_iso(row["window_start"]))] = dict(row)
+        return {key: out[key] for key in wanted if key in out}
 
     def clear_usage(self, account_id: str, peer_id: str | None = None) -> None:
         """删除窗口用量（可限定 peer）；P1-9 切换窗口类型后按消息重建。"""
-        conn = self._connect()
-        try:
+        with self._write() as conn:
             if peer_id:
                 conn.execute(
                     "DELETE FROM quota_usage WHERE account_id = ? AND peer_id = ?",
@@ -510,9 +668,16 @@ class Database:
                 )
             else:
                 conn.execute("DELETE FROM quota_usage WHERE account_id = ?", (account_id,))
-            conn.commit()
-        finally:
-            conn.close()
+
+    def reset_alert_flags(self, account_id: str, peer_id: str,
+                          window_start: datetime) -> None:
+        """重置某窗口的提醒标记，用于改额后重新评估（P2-3：不再让引擎直连数据库）。"""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE quota_usage SET alerted_warn = 0, alerted_over = 0 "
+                "WHERE account_id = ? AND peer_id = ? AND window_start = ?",
+                (account_id, peer_id, _iso(window_start)),
+            )
 
     def reset_quota_state(self, account_id: str, peer_id: str) -> int:
         """清空某 peer 的窗口用量并重置已计量标记，返回重置的消息数。
@@ -520,8 +685,7 @@ class Database:
         用于窗口类型/自定义区间变化后的重算（P1-9）：先清 `quota_usage`，
         再把该 peer 的 `quota_applied` 置 0，由额度引擎重新累计。
         """
-        conn = self._connect()
-        try:
+        with self._write() as conn:
             conn.execute(
                 "DELETE FROM quota_usage WHERE account_id = ? AND peer_id = ?",
                 (account_id, peer_id),
@@ -531,10 +695,7 @@ class Database:
                 "WHERE account_id = ? AND peer_id = ? AND token_count IS NOT NULL",
                 (account_id, peer_id),
             )
-            conn.commit()
             return int(cur.rowcount or 0)
-        finally:
-            conn.close()
 
     def mark_alerted(self, account_id: str, peer_id: str, window_start: datetime, level: str) -> None:
         field = "alerted_warn" if level == "warn" else "alerted_over"
@@ -1284,3 +1445,20 @@ class Database:
             conn.commit()
         finally:
             conn.close()
+
+
+# 迁移列表：下标 + 1 即 `user_version`。只能追加，不能修改已发布的步骤。
+MIGRATIONS = (
+    Database._migrate_v1,
+    Database._migrate_v2,
+    Database._migrate_v3,
+)
+
+
+def schema_version(db: Database) -> int:
+    """当前库的 schema 版本（供诊断/测试使用）。"""
+    conn = db._connect()
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+    finally:
+        conn.close()

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Iterable
 
 from pydantic import BaseModel, Field, computed_field, model_validator
 
@@ -245,18 +245,51 @@ class QuotaEngine:
         只扫描「已有启用规则」或「无规则但开了默认额度」的联系人，
         无规则/停用规则的消息留在队列里，不会把扫描窗口占满。
         `peer_id` 用于「保存单条规则时只补计该联系人」（P1-6）。
+
+        一批消息的用量累加与 `quota_applied` 标记在同一个事务里完成（P2-1），
+        避免每条消息两次提交；评估在写入之后进行，保证提醒看到最新用量。
         """
         now = now or datetime.now().astimezone()
-        events: list[AlertEvent] = []
-        # SQL 侧已按「启用规则 / 无规则且开了默认额度」过滤，这里不再重复查规则。
-        for row in self.db.pending_quota_messages(
+        rows = self.db.pending_quota_messages(
             self.account_id, limit=limit,
             include_unruled=self.default_limit_tokens > 0,
             peer_id=peer_id,
-        ):
-            events.extend(self.apply_metered(row, now=now))
-            self.db.mark_quota_applied(row["id"])
+        )
+        entries: list[tuple[str, str, datetime, int, bool]] = []
+        applied_ids: list[int] = []
+        to_evaluate: dict[str, QuotaRule] = {}
+        for row in rows:
+            planned = self._plan_usage(row, now)
+            if planned is None:
+                continue
+            rule, window, backfill = planned
+            entries.append((rule.account_id, row["peer_id"], window[0],
+                            int(row.get("token_count") or 0), backfill))
+            applied_ids.append(row["id"])
+            if not backfill:
+                to_evaluate[rule.peer_id] = rule
+
+        self.db.apply_usage_batch(entries, applied_ids)
+        events: list[AlertEvent] = []
+        for rule in to_evaluate.values():
+            events.extend(self._evaluate(rule, now))
         return events
+
+    def _plan_usage(self, row: dict[str, Any],
+                    now: datetime) -> tuple[QuotaRule, tuple[datetime, datetime], bool] | None:
+        """预计算一条消息应计入的规则/窗口，不写库。"""
+        peer_id = row["peer_id"]
+        tokens = int(row.get("token_count") or 0)
+        rule = self.get_rule(peer_id) or self._fallback_rule(peer_id, row.get("peer_name", ""))
+        if rule is None or not rule.enabled or tokens <= 0:
+            return None
+        event_time = _coerce_datetime(row["timestamp"])
+        window = resolve_window(rule, event_time)
+        if window is None:
+            return None
+        current = resolve_window(rule, now)
+        is_past_window = current is not None and window[0] < current[0]
+        return rule, window, is_past_window
 
     def _apply(self, peer_id: str, peer_name: str, tokens: int,
                event_time: datetime, now: datetime) -> list[AlertEvent]:
@@ -298,6 +331,48 @@ class QuotaEngine:
             ratio=ratio, is_backfill_only=backfill_only,
         )
 
+    def usage_many(self, peer_ids: Iterable[str], at: datetime | None = None,
+                   now: datetime | None = None) -> dict[str, Usage]:
+        """批量取多个联系人的额度状态（P2-9，避免排行榜逐个 N+1 查询）。
+
+        规则与用量各查一次数据库，之后在内存里按窗口拼接。
+        """
+        now = now or datetime.now().astimezone()
+        at = at or now
+        peers = list(dict.fromkeys(peer_ids))
+        if not peers:
+            return {}
+        rules = {r["peer_id"]: self._rule_from_row(r)
+                 for r in self.db.list_rules(self.account_id)
+                 if r["peer_id"] in set(peers)}
+        window_keys: list[tuple[str, QuotaRule, tuple[datetime, datetime] | None]] = []
+        for peer_id in peers:
+            rule = rules.get(peer_id) or self._fallback_rule(peer_id)
+            window = resolve_window(rule, at) or resolve_window(rule, now) if rule else None
+            window_keys.append((peer_id, rule, window))
+        wanted = {(rule.account_id, peer_id, window[0])
+                  for peer_id, rule, window in window_keys if rule and window}
+        usage_rows = self.db.get_usage_many(wanted)
+
+        result: dict[str, Usage] = {}
+        for peer_id, rule, window in window_keys:
+            if rule is None:
+                result[peer_id] = Usage(peer_id=peer_id)
+                continue
+            if window is None:
+                result[peer_id] = Usage(peer_id=peer_id, peer_name=rule.peer_name,
+                                        limit=rule.limit_tokens)
+                continue
+            row = usage_rows.get((rule.account_id, peer_id, window[0])) or {}
+            used = int(row.get("used_tokens", 0) or 0)
+            ratio = used / rule.limit_tokens if rule.limit_tokens else 0.0
+            result[peer_id] = Usage(
+                peer_id=peer_id, peer_name=rule.peer_name, window_start=window[0],
+                window_end=window[1], used=used, limit=rule.limit_tokens,
+                ratio=ratio, is_backfill_only=bool(row.get("backfill_only", 0)),
+            )
+        return result
+
     def _evaluate(self, rule: QuotaRule, now: datetime) -> list[AlertEvent]:
         window = resolve_window(rule, now)
         if window is None:
@@ -329,13 +404,4 @@ class QuotaEngine:
         )]
 
     def _reset_alert_flags(self, peer_id: str, window_start: datetime) -> None:
-        conn = self.db._connect()
-        try:
-            conn.execute(
-                "UPDATE quota_usage SET alerted_warn = 0, alerted_over = 0 "
-                "WHERE account_id = ? AND peer_id = ? AND window_start = ?",
-                (self.account_id, peer_id, window_start.isoformat()),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        self.db.reset_alert_flags(self.account_id, peer_id, window_start)

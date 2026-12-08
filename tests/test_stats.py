@@ -167,6 +167,27 @@ def test_summarize(db):
     assert s["top_peer"]["peer_id"] == "p2"
 
 
+def test_summary_and_bucketize_agree_on_window_boundary():
+    """P2-6：同一批数据下 summary.messages == sum(bucketize.messages)，且 end 为开区间。"""
+    tz8 = timezone(timedelta(hours=8))
+    base = datetime(2026, 10, 12, 0, 0, tzinfo=tz8)
+    rows = [
+        {"peer_id": "p", "peer_name": "P", "msg_type": "text",
+         "timestamp": base, "token_count": 10},
+        {"peer_id": "p", "peer_name": "P", "msg_type": "text",
+         "timestamp": base + timedelta(hours=12), "token_count": 20},
+        # 恰好落在 end：两者都应排除
+        {"peer_id": "p", "peer_name": "P", "msg_type": "text",
+         "timestamp": base + timedelta(days=1), "token_count": 40},
+    ]
+    start, end = base, base + timedelta(days=1)
+    summary = summarize(rows, start=start, end=end)
+    buckets = bucketize(rows, bucket="day", start=start, end=end)
+    assert summary["messages"] == 2
+    assert sum(b["messages"] for b in buckets) == 2
+    assert summary["tokens"] == sum(b["tokens"] for b in buckets) == 30
+
+
 def test_recent_dates_covers_requested_days():
     end = NOW.replace(hour=0, minute=0, second=0, microsecond=0)
     days = recent_dates(end=end, days=7)

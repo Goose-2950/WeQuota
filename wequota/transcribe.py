@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
@@ -199,6 +200,8 @@ class WhisperTranscriber:
         )
         self._model = None
         self._load_error: str | None = None
+        # P2-12：模型懒加载与转写串行化，避免并发首次加载把内存翻倍。
+        self._lock = threading.Lock()
 
     # ---------- 状态 ----------
 
@@ -272,6 +275,10 @@ class WhisperTranscriber:
     # ---------- 模型 ----------
 
     def load(self) -> Any:
+        with self._lock:
+            return self._load_locked()
+
+    def _load_locked(self) -> Any:
         if self._model is not None:
             return self._model
         if self._load_error:
@@ -350,11 +357,13 @@ class WhisperTranscriber:
         cached = self.cache.get(key)
         if cached is not None:
             return cached
-        model = self.load()
-        segments, _info = model.transcribe(
-            path, language=self.config.language, beam_size=self.config.beam_size,
-        )
-        text = "".join(_segment_text(segments)).strip()
+        # P2-12：模型不保证线程安全，转写与加载共用一把锁串行执行。
+        with self._lock:
+            model = self._load_locked()
+            segments, _info = model.transcribe(
+                path, language=self.config.language, beam_size=self.config.beam_size,
+            )
+            text = "".join(_segment_text(segments)).strip()
         self.cache.put(key, text)
         return text
 

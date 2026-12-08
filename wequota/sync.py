@@ -310,6 +310,16 @@ class SyncWorker:
             self._thread.join(timeout=timeout)
         self._thread = None
 
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """等待当前 poll 结束（合并账号等需要独占数据库的操作前调用）。
+
+        返回 True 表示已空闲；超时返回 False，由调用方决定是否继续。
+        """
+        acquired = self._lock.acquire(timeout=timeout)
+        if acquired:
+            self._lock.release()
+        return acquired
+
     def is_alive(self) -> bool:
         return bool(self._thread is not None and self._thread.is_alive())
 

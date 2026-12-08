@@ -144,3 +144,31 @@ def test_platform_start_scripts_exist():
     assert (REPO_ROOT / "installer" / "start-windows.bat").exists()
     macos = REPO_ROOT / "installer" / "start-macos.command"
     assert macos.exists()
+
+
+# ---------- 导入副作用（P2-10） ----------
+
+def test_importing_app_does_not_create_database(tmp_path, monkeypatch):
+    """import wequota.app 不应在当前目录创建数据库。"""
+    import importlib
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    sys.modules.pop("wequota.app", None)
+    try:
+        importlib.import_module("wequota.app")
+        assert not (tmp_path / "data" / "wequota.db").exists()
+    finally:
+        sys.modules.pop("wequota.app", None)
+
+
+def test_accessing_app_attribute_builds_fastapi(tmp_path, monkeypatch):
+    """兼容入口：首次读取 `wequota.app.app` 才装配 FastAPI。"""
+    import importlib
+
+    from fastapi import FastAPI
+
+    monkeypatch.chdir(tmp_path)
+    module = importlib.import_module("wequota.app")
+    app = module.app
+    assert isinstance(app, FastAPI)

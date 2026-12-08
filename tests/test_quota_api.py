@@ -59,6 +59,34 @@ def test_usage_without_rule_and_without_default_limit_has_no_limit(db):
     assert body["items"][0]["limit"] is None
 
 
+def test_usage_many_matches_single_reads(db):
+    """P2-9：批量查询结果应与逐个 usage() 一致。"""
+    from datetime import datetime
+
+    from wequota.contracts import MessageEnvelope
+    from wequota.quota import QuotaEngine, QuotaRule
+
+    now = datetime.now().astimezone()
+    engine = QuotaEngine(db, "accA")
+    for peer, limit in (("p1", 1000), ("p2", 2000)):
+        engine.set_rule(QuotaRule(account_id="accA", peer_id=peer,
+                                  window_type="daily", limit_tokens=limit), now=now)
+    for i, (peer, tokens) in enumerate((("p1", 100), ("p2", 300))):
+        msg = MessageEnvelope(account_id="accA", msg_id=f"m{i}", peer_id=peer,
+                              direction="recv", msg_type="text", timestamp=now, text="x")
+        msg.token_count = tokens
+        db.upsert_messages([msg])
+    engine.run_pending(now=now)
+
+    batch = engine.usage_many(["p1", "p2", "p3"], now=now)
+    for peer in ("p1", "p2", "p3"):
+        single = engine.usage(peer, now=now)
+        assert batch[peer].used == single.used
+        assert batch[peer].limit == single.limit
+        assert batch[peer].window_start == single.window_start
+    assert batch["p1"].used == 100 and batch["p2"].used == 300
+
+
 def test_frontend_method_saves_rule(client):
     """P0-4：前端按 PUT 保存；这里用同一方法断言接口契约。"""
     r = client.put("/api/quota/rules", json={"peer_id": "wxid_alice",

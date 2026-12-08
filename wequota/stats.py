@@ -78,9 +78,8 @@ def bucketize(
 
     agg: dict[datetime, dict[str, Any]] = {}
     for r in rows:
-        ts = _local(r["timestamp"])
-        # end 为开区间（exclusive），避免多出一个空桶
-        if ts < start or ts >= end:
+        # 与 summarize 统一为左闭右开 [start, end)（P2-6）
+        if not _in_window(r["timestamp"], start, end):
             continue
         key = _floor(r["timestamp"], bucket)
         item = agg.setdefault(key, {"tokens": 0, "messages": 0})
@@ -124,14 +123,26 @@ def by_type(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- 总览 / 报表
 
 
+def _in_window(ts: datetime, start: datetime | None,
+               end: datetime | None) -> bool:
+    """统一的统计口径：`[start, end)` 左闭右开（P2-6）。
+
+    `end` 是开区间时，`summary` 与 `bucketize` 在边界时刻的计数才一致；
+    `end=now` 也不会把未来时间戳算进来。
+    """
+    local = _local(ts)
+    if start is not None and local < _local(start):
+        return False
+    if end is not None and local >= _local(end):
+        return False
+    return True
+
 def summarize(rows: Iterable[dict[str, Any]],
               start: datetime | None = None,
               end: datetime | None = None) -> dict[str, Any]:
     rows = list(rows)
     if start or end:
-        rows = [r for r in rows
-                if (start is None or _local(r["timestamp"]) >= _local(start))
-                and (end is None or _local(r["timestamp"]) <= _local(end))]
+        rows = [r for r in rows if _in_window(r["timestamp"], start, end)]
     peers = {r["peer_id"] for r in rows}
     ranked = rank_peers(rows, limit=1)
     return {

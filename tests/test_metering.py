@@ -191,3 +191,36 @@ def test_pipeline_saves_meter_detail(db, meter):
     row = db.query_messages()[0]
     assert row["meter_detail"]
     assert "frames" in row["meter_detail"]
+
+
+def test_pipeline_serializes_concurrent_runs(db):
+    """P2-12：两个线程同时跑流水线，每条消息只计量一次。"""
+    import threading
+    import time
+
+    from wequota.metering import Meter
+
+    class SlowMeter(Meter):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+            self._guard = threading.Lock()
+
+        def measure(self, msg_type, text, media_meta, media_path=None):
+            with self._guard:
+                self.calls += 1
+            time.sleep(0.002)          # 拉长窗口，放大并发冲突
+            return super().measure(msg_type, text, media_meta, media_path)
+
+    db.upsert_messages([env(f"m{i}", text="你好") for i in range(20)])
+    slow = SlowMeter()
+    pipeline = MeteringPipeline(db, slow)
+
+    threads = [threading.Thread(target=pipeline.run_until_drained) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert slow.calls == 20                     # 每条消息只测一次
+    assert all(r["token_count"] is not None for r in db.query_messages())

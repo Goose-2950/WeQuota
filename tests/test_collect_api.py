@@ -165,6 +165,21 @@ def test_merge_accounts_pauses_and_resumes_sync_thread(db):
     assert worker.account_id == "new"
 
 
+def test_lifespan_stops_running_sync_worker(db):
+    """P2-11：应用退出时应停止仍在运行的同步线程。"""
+    from wequota.collector.mock import MockCollector
+    from wequota.sync import SyncWorker
+
+    worker = SyncWorker(db, MockCollector(account_id="wxid_demo"), account_id="wxid_demo")
+    worker.start()
+    assert worker.is_alive()
+
+    app = create_app(db=db, sync_worker=worker)
+    with TestClient(app):
+        assert worker.is_alive()
+    assert not worker.is_alive()
+
+
 def test_stats_can_be_scoped_per_account(db):
     client = TestClient(create_app(db=db))
     seed(db, "wxid_a", "wxid_alice")

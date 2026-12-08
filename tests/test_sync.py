@@ -194,6 +194,7 @@ def test_start_and_stop_thread(tmp_path):
     worker.stop()
     assert worker.polls >= 1
     assert not worker.is_alive()
+    assert worker.wait_idle(timeout=1) is True     # P2-11：停机后应空闲
 
 
 def test_snapshot_reports_state(tmp_path):

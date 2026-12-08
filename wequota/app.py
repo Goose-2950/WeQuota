@@ -12,6 +12,7 @@ import secrets
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -153,7 +154,24 @@ def create_app(
     app_config = app_config or (load_app_config(config_path) if config_path else AppConfig())
     db = db or Database(DEFAULT_DB_PATH)
     db.init()
-    app = FastAPI(title="WeQuota", version=__version__, description="微信聊天 Token 限额工具")
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        """P2-11：停机时先停同步线程（等待当前轮次结束），再释放应用。
+
+        启动仍由 CLI 的 `setup_collector()` 负责，避免与 `auto_start` 配置重复拉起；
+        这里只补停机路径，让 Ctrl+C / 嵌入式关闭能优雅收敛。
+        """
+        try:
+            yield
+        finally:
+            worker = getattr(application.state, "sync_worker", None)
+            if worker is not None and worker.is_alive():
+                worker.stop(timeout=5.0)
+            log.info("同步线程已停止")
+
+    app = FastAPI(title="WeQuota", version=__version__,
+                  description="微信聊天 Token 限额工具", lifespan=lifespan)
     app.state.db = db
     app.state.default_account_id = account_id or DEFAULT_ACCOUNT_ID
     # 设置面板保存时回写的位置；留空表示「只改内存、不落盘」（测试或未指定时用）
@@ -275,13 +293,22 @@ def create_app(
     app.state.backup_config = backup_config
 
     _engines: dict[str, QuotaEngine] = {app.state.default_account_id: quota}
+    _engines_lock = threading.Lock()
 
     def engine_for(account: str) -> QuotaEngine:
-        """每个微信号一套限额引擎（规则/用量按 account_id 隔离）。"""
-        if account not in _engines:
-            _engines[account] = QuotaEngine(
-                db, account, default_limit_tokens=quota_config.default_limit_tokens)
-        return _engines[account]
+        """每个微信号一套限额引擎（规则/用量按 account_id 隔离）。
+
+        P2-4：并发请求可能同时触发创建，用锁保证只建一个；锁只覆盖字典操作，
+        不包住后续查询/写库，避免拖长请求。
+        """
+        engine = _engines.get(account)
+        if engine is not None:
+            return engine
+        with _engines_lock:
+            if account not in _engines:
+                _engines[account] = QuotaEngine(
+                    db, account, default_limit_tokens=quota_config.default_limit_tokens)
+            return _engines[account]
 
     def account_of(value: str | None) -> str:
         return value or app.state.default_account_id
@@ -311,7 +338,10 @@ def create_app(
 
     @app.post("/api/meter/run")
     def run_metering(account_id: str | None = None) -> dict[str, Any]:
-        """手动计量：流水线跨账号计量，额度评估只落到请求账号（P1-15）。"""
+        """手动计量：流水线跨账号计量，额度评估只落到请求账号（P1-15）。
+
+        P2-12：计量流水线自带锁，与后台同步串行，不会重复处理同一批消息。
+        """
         metered = pipeline.run_until_drained()
         engine = engine_for(account_of(account_id))
         return {"metered": metered, **_run_quota(engine.run_pending())}
@@ -652,13 +682,14 @@ def create_app(
     @app.get("/api/stats/ranking")
     def stats_ranking(days: int | None = 7, limit: int = Query(default=10, ge=1, le=200),
                       account_id: str | None = None) -> dict[str, Any]:
-        """联系人 token 消耗排行榜，并合并当前窗口的额度状态。"""
+        """联系人 token 消耗排行榜，并合并当前窗口的额度状态（P2-9：批量查用量）。"""
         start, end = _window(days)
         engine = engine_for(account_of(account_id))
         rows = db.iter_metered(engine.account_id, start=start, end=end)
         items = rank_peers(rows, limit=limit)
+        usages = engine.usage_many([item["peer_id"] for item in items], now=end)
         for item in items:
-            usage = engine.usage(item["peer_id"])
+            usage = usages[item["peer_id"]]
             item.update({
                 "used": usage.used, "limit": usage.limit, "ratio": round(usage.ratio, 4),
                 "remaining": usage.remaining, "window_start": usage.window_start,
@@ -743,10 +774,14 @@ def create_app(
         end: datetime | None = None,
         msg_type: str | None = None,
         limit: int = Query(default=200, ge=1, le=5000),
+        after_id: int | None = Query(default=None, ge=1),
+        before_id: int | None = Query(default=None, ge=1),
     ) -> dict[str, Any]:
+        """消息列表；`after_id`/`before_id` 为游标，`total` 是过滤条件下的真实总数（P2-8）。"""
+        account = account_of(account_id)
         rows = db.query_messages(
-            account_id=account_of(account_id), peer_id=peer_id, start=start, end=end,
-            msg_type=msg_type, limit=limit,
+            account_id=account, peer_id=peer_id, start=start, end=end,
+            msg_type=msg_type, limit=limit, after_id=after_id, before_id=before_id,
         )
         items = [
             {
@@ -765,12 +800,28 @@ def create_app(
             }
             for r in rows
         ]
-        return {"items": items, "total": len(items)}
+        return {
+            "items": items,
+            "total": db.count_query_messages(account_id=account, peer_id=peer_id,
+                                             start=start, end=end, msg_type=msg_type),
+            "returned": len(items),
+            "next_after_id": items[-1]["id"] if items else None,
+        }
 
     @app.get("/api/peers")
-    def list_peers(account_id: str | None = None) -> dict[str, Any]:
+    def list_peers(account_id: str | None = None,
+                   q: str | None = None,
+                   limit: int | None = Query(default=None, ge=1, le=5000),
+                   offset: int = Query(default=0, ge=0)) -> dict[str, Any]:
+        """联系人与消息数；传 `q/limit/offset` 可分页搜索（P2-7）。
+
+        不传 `limit` 时仍返回全量，保持大屏虚拟列表的既有行为。
+        """
         account = account_of(account_id)
-        return {"items": db.list_peer_summaries(account)}
+        items = db.list_peer_summaries(account, limit=limit, offset=offset, query=q)
+        if limit is None and not q:
+            return {"items": items}
+        return {"items": items, "limit": limit, "offset": offset, "query": q or ""}
 
     # ---------------- M11 大屏设置 ----------------
 
@@ -875,4 +926,21 @@ def create_app(
     return app
 
 
-app = create_app(config_path="config.json")   # uvicorn wequota.app:app 入口（会读取仓库 config.json）
+def _lazy_app() -> FastAPI:
+    """兼容 `uvicorn wequota.app:app` 的惰性入口（P2-10）。
+
+    模块导入时不再创建数据库；第一次访问 `app` 才按当前目录 `config.json` 装配。
+    """
+    global _APP_INSTANCE
+    if _APP_INSTANCE is None:
+        _APP_INSTANCE = create_app(config_path="config.json")
+    return _APP_INSTANCE
+
+
+_APP_INSTANCE: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    if name == "app":
+        return _lazy_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

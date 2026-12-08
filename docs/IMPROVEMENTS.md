@@ -52,9 +52,9 @@
 | P1 | 发送失败仍写入冷却，额度告警不重试（已修复） | 邮件临时故障即丢提醒，与资金告警语义不一致 |
 | P1 | `reset_metering()` 不清理 `quota_usage`（已修复） | 重新计量后额度用量翻倍 |
 | P1 | `/api/ingest/mock`、`/api/meter/run` 写死默认账号（已修复） | 多账号下演示/手动计量写错账号 |
-| P2 | 每次 SQLite 操作新建连接，无统一 PRAGMA | 连接开销大，锁等待行为不一致 |
+| P2 | 每次 SQLite 操作新建连接，无统一 PRAGMA（已修复） | 连接开销大，锁等待行为不一致 |
 | P2 | `app.py`、`App.vue` 体量过大，缺少模块边界 | 维护和测试成本持续上升 |
-| P2 | `/api/peers` 一次返回约 2MB，无分页/ETag | 首屏慢、内存峰值高、弱网体验差 |
+| P2 | `/api/peers` 一次返回约 2MB，无分页/ETag（已修复） | 首屏慢、内存峰值高、弱网体验差 |
 | P3 | 测试慢、CI 只有 pytest + build | 回归发现问题晚，质量门槛不足 |
 | P3 | 架构/API/数据模型/变更日志文档缺失 | 新成员与后续迭代缺少稳定参考 |
 
@@ -844,6 +844,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-1 SQLite 连接策略
 
+> 状态：已修复（2026-12-08）。`_connect()` 统一 `timeout=5`、`busy_timeout=5000`、`foreign_keys=ON`，`init()` 设 `synchronous=NORMAL`；新增 `_write()`/`_read()` 事务上下文；`run_pending` 改为 `pending → 内存规划 → apply_usage_batch 一次事务回写`。本机 500 条批量从约 5.4s 降到约 0.5s，3000 条约 0.9s。回归测试见 `tests/test_storage.py` 的连接/原子批量用例。
+
 **现状**
 
 `Database._connect()`（`wequota/storage.py:155`）每次操作新建连接，只设置 `row_factory`。仅 `init()` 设置 `journal_mode=WAL`。
@@ -876,6 +878,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-2 Schema 迁移缺少版本框架
 
+> 状态：已修复（2026-12-08）。改用 `PRAGMA user_version` + 有序 `MIGRATIONS`（v1 补列、v2 时间规范化为 UTC、v3 待计索引）；重复启动只跑未应用版本，失败由 `init()` 事务回滚。回归测试见 `tests/test_storage.py` 的迁移版本用例。
+
 **现状**
 
 `Database.init()` 执行 `SCHEMA` 后调用 `_migrate()`，通过 `PRAGMA table_info` 逐列 `ALTER TABLE`（`wequota/storage.py:160`）。
@@ -902,6 +906,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-3 私有连接方法被跨模块调用
 
+> 状态：已修复（2026-12-08）。新增 `Database.reset_alert_flags()`，`QuotaEngine._reset_alert_flags()` 改为调用公开方法；全库仅 `storage.py` 与测试出现 `_connect`。
+
 **现状**
 
 `QuotaEngine._reset_alert_flags()`（`wequota/quota.py:302`）直接调用 `self.db._connect()` 并手写 SQL。
@@ -924,6 +930,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 ---
 
 ### P2-4 单 `SyncWorker` 承载多账号
+
+> 状态：部分修复（2026-12-08）。`_engines` 已加锁，避免并发重复创建；「是否支持多账号并行采集」仍是产品决策，未改动采集线程模型。回归验证见 `tests/test_collect_api.py` 的多账号引擎用例。
 
 **现状**
 
@@ -981,6 +989,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-6 统计边界与聚合口径
 
+> 状态：已修复（2026-12-08）。新增 `stats._in_window()`，`summarize()` 与 `bucketize()` 统一为左闭右开 `[start, end)`。回归测试见 `tests/test_stats.py::test_summary_and_bucketize_agree_on_window_boundary`。
+
 **现状**
 
 - `summarize()` 用 `timestamp <= end`（闭区间，`wequota/stats.py:127`）。
@@ -1005,6 +1015,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 ---
 
 ### P2-7 `/api/peers` 全量返回
+
+> 状态：已修复（2026-12-08）。`/api/peers` 新增 `q/limit/offset` 搜索分页，`list_peer_summaries()` 支持 SQL 侧过滤与分页；不传 `limit` 时保留全量以兼容现有虚拟列表。回归测试见 `tests/test_api.py::test_peers_endpoint_supports_search_and_paging`。
 
 **现状**
 
@@ -1032,6 +1044,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-8 `/api/messages` 缺少分页
 
+> 状态：已修复（2026-12-08）。新增 `after_id`/`before_id` 游标与 `next_after_id`；`total` 改为同条件真实 `COUNT(*)`（新增 `count_query_messages()`），另返回 `returned`。回归测试见 `tests/test_api.py::test_messages_endpoint_paginates_with_cursor`。
+
 **现状**
 
 `list_messages` 只支持 `limit`（最大 5000），没有 offset/cursor；`total` 返回的是本页条数，不是总数。
@@ -1056,6 +1070,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-9 排行榜的 N+1 查询
 
+> 状态：已修复（2026-12-08）。新增 `QuotaEngine.usage_many()` 与 `Database.get_usage_many()`，排行榜一次取规则、一次 `IN` 取用量；`stats_ranking` 已改用批量接口。回归测试见 `tests/test_quota_api.py::test_usage_many_matches_single_reads`。
+
 **现状**
 
 `stats_ranking`（`wequota/app.py:535`）先取排行榜，再对每个 peer 调用 `engine.usage()`；`usage()` 每次都 `get_rule()` + `get_usage()`，各新建一次连接。
@@ -1079,6 +1095,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 ---
 
 ### P2-10 导入 `wequota.app` 的副作用
+
+> 状态：已修复（2026-12-08）。`wequota.app` 改为模块 `__getattr__` 惰性入口：`import wequota.app` 不再建库，`uvicorn wequota.app:app` 首次读取属性时才按 `config.json` 装配。回归测试见 `tests/test_deploy.py`。
 
 **现状**
 
@@ -1105,6 +1123,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### P2-11 生命周期与优雅停机
 
+> 状态：已修复（2026-12-08）。`create_app()` 使用 `FastAPI(lifespan=...)`，退出时等待并停止同步线程；`SyncWorker.wait_idle()` 供需要独占数据库的操作使用。回归测试见 `tests/test_collect_api.py::test_lifespan_stops_running_sync_worker`。
+
 **现状**
 
 `create_app()` 没有 `lifespan`/`shutdown` 钩子；`cli.main()` 直接 `uvicorn.run(app, ...)`（`wequota/cli.py:541`）。`SyncWorker` 是 daemon 线程，停止依赖进程退出。
@@ -1130,6 +1150,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 ---
 
 ### P2-12 计量流水线并发
+
+> 状态：已修复（2026-12-08）。`MeteringPipeline` 增加内部锁，`run_until_drained()` 整轮持锁；`WhisperTranscriber` 的模型加载与转写共用一把锁串行执行。回归测试见 `tests/test_metering.py::test_pipeline_serializes_concurrent_runs`。
 
 **现状**
 
@@ -1485,6 +1507,8 @@ return {"metered": metered, **_run_quota(quota.run_pending())}
 
 ### 里程碑 3：架构与性能（1–2 周，按需）
 
+> 状态：P2-1/2/3/6/7/8/9/10/11/12 已实现（2026-12-08）；P2-4 只做了 `_engines` 加锁，多账号采集仍待产品决策；P2-5 路由拆分与 P2-13 回填性能优化未做。
+
 1. P2-1 连接策略与批量事务。
 2. P2-2 迁移版本框架。
 3. P2-3 去除私有 `_connect` 调用。
@@ -1556,6 +1580,20 @@ P1 安全与可靠性补充：
 - [ ] CI 产物 smoke test 通过。
 - [ ] 首屏 JS gzip < 200KB。
 - [ ] `docs/` 文档索引与 `/openapi.json` 一致。
+
+P2 架构与性能补充（2026-12-08）：
+
+- [ ] 每个连接 `busy_timeout >= 1000`、`foreign_keys=1`、`journal_mode=wal`。
+- [ ] `apply_usage_batch` 中途失败时整批回滚。
+- [ ] 重复 `init()` 不重复执行迁移，`PRAGMA user_version` 为最新。
+- [ ] 旧库升级后新增列齐全、时间戳已规范化。
+- [ ] `summary.messages` 等于 `bucketize` 各桶消息数之和。
+- [ ] `/api/peers?q=&limit=&offset=` 分页无重复无遗漏。
+- [ ] `/api/messages` 用 `after_id` 翻页，`total` 与数据库计数一致。
+- [ ] `usage_many()` 结果与逐个 `usage()` 一致。
+- [ ] `import wequota.app` 不创建 `data/`。
+- [ ] 应用退出后同步线程已停止。
+- [ ] 三线程并发跑计量流水线，每条消息只计量一次。
 
 ---
 
